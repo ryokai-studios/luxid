@@ -1,0 +1,15 @@
+grab { monotonic_millis } from "std::time";
+grab { write_stderr_line } from "std::io";
+grab { Request, next } from "request";
+grab { Response } from "response";
+
+# Writes a line for each request: what was asked, the status, and how long it took.
+export function logger(request: Request) -> Response {
+    let start = monotonic_millis();
+    let response = request.next();
+
+    # Not `echo`, which keeps lines back for a while when they go to a file.
+    write_stderr_line("{request.method} {request.path} {response.status} {monotonic_millis() - start}ms");
+
+    return response;
+}
