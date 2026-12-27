@@ -1,0 +1,113 @@
+grab { from_bytes, TextError } from "std::text";
+grab { parse, Value, JsonError } from "std::json";
+grab { Outcome } from "std::outcome";
+grab { write_stderr_line } from "std::io";
+grab { Response, fail } from "response";
+grab { parse_url_query, position_in } from "url";
+grab { slice } from "std::text";
+
+# What a client asked for.
+export struct Request {
+    method: string,
+    path: string,
+    # The parts of the path that the route names, as `id` in `/users/:id`.
+    params: map<string, string>,
+    queries: map<string, string>,
+    # By name, in lower case.
+    headers: map<string, string>,
+    body: bytes,
+    # Who asked, as an address and a port.
+    peer: string,
+    # What middleware leaves for the handlers after it; see `with`.
+    values: map<string, string>,
+    # The middleware and the handler that answer this, and which of them is next.
+    chain: list<fn(Request) -> Response>,
+    position: i32
+}
+
+# Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
+# so that every middleware before it sees that.
+export function next(request: Request) -> Response {
+    let handler = request.chain[request.position];
+    let mut inner = request;
+    inner.position += 1;
+
+    try {
+        return handler(inner);
+    } catch (error) {
+        write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
+    }
+
+    return fail(500, "Internal Server Error");
+}
+
+# A part of the path that the route names: `param("id")` in `/users/:id`.
+export function param(request: Request, name: string) -> string {
+    if (!contains(request.params, name)) panic("the route has no :{name}");
+
+    return request.params[name];
+}
+
+# A value after the `?` in the address, or `otherwise` if it isn't there.
+export function query(request: Request, name: string, otherwise: string) -> string {
+    return contains(request.queries, name) ? request.queries[name] : otherwise;
+}
+
+# A header, by its name in lower case, or `otherwise` if it isn't there.
+export function header(request: Request, name: string, otherwise: string) -> string {
+    return contains(request.headers, name) ? request.headers[name] : otherwise;
+}
+
+# What a middleware before this one left under `name`.
+export function value(request: Request, name: string) -> string {
+    if (!contains(request.values, name)) panic("no middleware left a value named {name}");
+
+    return request.values[name];
+}
+
+# The same request with a value for the handlers after this one:
+# `request.with("user", id).next()`.
+export function with(request: Request, name: string, value: string) -> Request {
+    let mut values: map<string, string> = {};
+    for (known, kept in request.values) values[known] = kept;
+    values[name] = value;
+
+    let mut changed = request;
+    changed.values = values;
+
+    return changed;
+}
+
+export function read_text(request: Request) -> Outcome<string, TextError> {
+    return from_bytes(request.body);
+}
+
+export function read_json(request: Request) -> Outcome<Value, JsonError> {
+    return match from_bytes(request.body) {
+        Pass(text) => parse(text)
+        Fail(error) => Outcome<Value, JsonError>::Fail(JsonError {
+            code: error.code,
+            message: error.message,
+            help: error.help
+        })
+    };
+}
+
+# A request that no client sent, to try a router without a server:
+# `site.handle(test_request("GET", "/users/7", ""))`.
+export function test_request(method: string, address: string, body: string) -> Request {
+    let question = position_in(address, "?");
+
+    return Request {
+        method: method,
+        path: question < 0 ? address : slice(address, 0, question),
+        params: {},
+        queries: parse_url_query(question < 0 ? "" : slice(address, question + 1, len(address))),
+        headers: {},
+        body: bytes(body),
+        peer: "test",
+        values: {},
+        chain: [],
+        position: 0
+    };
+}
