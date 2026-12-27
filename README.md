@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.3 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs a Xenith newer than 0.8.3. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -82,8 +82,29 @@ function show(request: Request) -> Response {
 | `request.param("id")` | a part of the path that the route names |
 | `request.query("page", "1")` | a value after the `?`, or the second one |
 | `request.header("accept", "")` | a header, by its name in lower case |
-| `request.read_text()`, `request.read_json()` | an `Outcome` with the body |
+| `request.read_json<User>()` | the JSON in the body as a `User` |
+| `request.read_text()` | an `Outcome` with the body as text |
 | `request.method`, `path`, `body`, `peer` | as they came |
+
+A body that doesn't fit the type becomes a 422 without any code of yours:
+
+```xenith
+struct NewUser {
+    name: string,
+    age: i32,
+    tags: list<string> = []
+}
+
+function create(request: Request) -> Response {
+    let user = request.read_json<NewUser>();
+
+    return json(user).with_status(201);
+}
+```
+
+Without an age the client gets `{"error": "age is missing"}`, and with the wrong kind of
+value `{"error": "tags[0]: expected a string, found a number"}`. Fields with a default and
+those of type `Option` may be missing.
 
 ## Responses
 
