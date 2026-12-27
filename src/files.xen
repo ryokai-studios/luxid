@@ -1,0 +1,127 @@
+grab { read_bytes, size, modified, is_file, is_dir, FsError } from "std::fs";
+grab { split, lower, trim, starts_with } from "std::text";
+grab { Outcome } from "std::outcome";
+grab { Request, param, header } from "request";
+grab { Response, empty, fail, with_header } from "response";
+grab { Route, get } from "router";
+
+export struct FileOptions {
+    # How long browsers keep a file without asking whether it changed, in seconds.
+    max_age: i64 = 0i64
+}
+
+# What a file is, by its ending.
+const KINDS: map<string, string> = {
+    "avif": "image/avif",
+    "bmp": "image/bmp",
+    "css": "text/css; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "gif": "image/gif",
+    "htm": "text/html; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "ico": "image/x-icon",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "js": "text/javascript; charset=utf-8",
+    "json": "application/json",
+    "map": "application/json",
+    "md": "text/markdown; charset=utf-8",
+    "mjs": "text/javascript; charset=utf-8",
+    "mp3": "audio/mpeg",
+    "mp4": "video/mp4",
+    "ogg": "audio/ogg",
+    "otf": "font/otf",
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "ttf": "font/ttf",
+    "txt": "text/plain; charset=utf-8",
+    "wasm": "application/wasm",
+    "wav": "audio/wav",
+    "webm": "video/webm",
+    "webmanifest": "application/manifest+json",
+    "webp": "image/webp",
+    "woff": "font/woff",
+    "woff2": "font/woff2",
+    "xml": "application/xml",
+    "zip": "application/zip"
+};
+
+function kind_of(path: string) -> string {
+    let parts = split(path, ".");
+    let ending = lower(parts[len(parts) - 1]);
+
+    return contains(KINDS, ending) ? KINDS[ending] : "application/octet-stream";
+}
+
+# One file as an answer, such as a page. A file that can't be read is an error.
+export function file(path: string) -> Response {
+    let data = match read_bytes(path) {
+        Pass(data) => data
+        Fail(error) => unreadable(path, error.message)
+    };
+
+    # Without `nosniff`, browsers may decide by themselves what a file is.
+    return Response {
+        status: 200,
+        headers: [("Content-Type", kind_of(path)), ("X-Content-Type-Options", "nosniff")],
+        body: data
+    };
+}
+
+function unreadable(path: string, problem: string) -> bytes {
+    panic("{path}: {problem}");
+
+    return bytes("");
+}
+
+# Answers with the files in a folder: `.nest("/assets", files("public", {}))`.
+export function files(folder: string, options: FileOptions) -> list<Route> {
+    if (!is_dir(folder)) panic("there is no folder {folder} for files");
+    if (options.max_age < 0) panic("the files in {folder} have a max_age below zero");
+
+    return [get("/*path", fn(request: Request) -> Response => answer_file(folder, options, request))];
+}
+
+function answer_file(folder: string, options: FileOptions, request: Request) -> Response {
+    let inside = request.param("path");
+    # An encoded slash isn't the end of a part, so it can't be in the name of a file.
+    if (contains(lower(request.path), "%2f") || !is_inside(inside)) return fail(404, "Not Found");
+
+    let path = folder + "/" + inside;
+    if (!is_file(path)) return fail(404, "Not Found");
+
+    # Before reading, so that a change in between can't give the new tag to the old file.
+    let tag = "\"" + number_or_zero(size(path)) + "-" + number_or_zero(modified(path)) + "\"";
+    let found = is_known(request.header("if-none-match", ""), tag) ? empty(304) : file(path);
+    let kept = options.max_age == 0 ? "no-cache" : "max-age={options.max_age}";
+
+    return found.with_header("ETag", tag).with_header("Cache-Control", kept);
+}
+
+function number_or_zero(found: Outcome<i64, FsError>) -> string {
+    return match found {
+        Pass(number) => "{number}"
+        Fail(error) => "0"
+    };
+}
+
+# Whether a path stays in its folder. Names that start with a dot are hidden, as is `..`.
+function is_inside(path: string) -> bool {
+    let data = bytes(path);
+    for (i in range(0, len(data))) if (data[i] < 32 || data[i] == 92 || data[i] == 127) return false;
+
+    for (part in split(path, "/")) if (part == "" || starts_with(part, ".")) return false;
+
+    return true;
+}
+
+# Whether the browser has the file with this tag.
+function is_known(tags: string, tag: string) -> bool {
+    for (known in split(tags, ",")) {
+        let one = trim(known);
+        if (one == tag || one == "W/" + tag || one == "*") return true;
+    }
+
+    return false;
+}
