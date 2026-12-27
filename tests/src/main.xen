@@ -1,6 +1,6 @@
 grab { router, get, post, delete, under, Route, text, json, html, empty, redirect, listen, test_request, Router, Request, Response } from "luxid";
-grab { spawn } from "std::task";
-grab { sleep_millis } from "std::time";
+grab { spawn, wait_all } from "std::task";
+grab { sleep_millis, monotonic_millis } from "std::time";
 grab { connect, read, write, close, timeout } from "std::net";
 grab { from_bytes, starts_with, ends_with, split } from "std::text";
 
@@ -65,6 +65,54 @@ function bodies_become_structs() -> null {
     check("a wrong type", sent("{{\"name\":1}}"), "422 saw({{\"error\":\"name: expected a string, found a number\"}})");
     check("not JSON", sent("name=Ama"), "422 saw({{\"error\":\"not valid JSON at line 1, column 1\"}})");
     check("no body", sent(""), "422 saw({{\"error\":\"not valid JSON: it ends too early\"}})");
+}
+
+async function look_up(name: string) -> string {
+    sleep_millis(100i64);
+    if (name == "") panic("no name");
+
+    return "found {name}";
+}
+
+async function send_mail(sent: map<string, string>, name: string) -> null {
+    sleep_millis(50i64);
+
+    let mut mails = sent;
+    mails[name] = "sent";
+}
+
+async function both(request: Request) -> Response {
+    let first = look_up(request.param("first"));
+    let second = look_up(request.query("second", ""));
+
+    return text(await first + ", " + await second);
+}
+
+function async_handlers_are_handlers() -> null {
+    let mails: map<string, string> = {};
+    let site = router()
+        .add(get("/both/:first", both))
+        .add(get("/one", async fn(request: Request) -> Response {
+            return text(await look_up("one"));
+        }))
+        .add(post("/mail", fn(request: Request) -> Response {
+            send_mail(mails, "ama");
+
+            return empty(202);
+        }))
+        .layer(async fn(request: Request) -> Response => request.next());
+
+    let start = monotonic_millis();
+    check("two at once", ask(site, "GET", "/both/a?second=b"), "200 found a, found b");
+    check_true("take the time of one", monotonic_millis() - start < 190);
+
+    check("an async closure", ask(site, "GET", "/one"), "200 found one");
+    check("an error in one", ask(site, "GET", "/both/a?second="), "500 {{\"error\":\"Internal Server Error\"}}");
+
+    check("work after the answer", ask(site, "POST", "/mail"), "202 ");
+    check_true("isn't waited for", len(mails) == 0);
+    wait_all();
+    check("but done", mails["ama"], "sent");
 }
 
 function crash(request: Request) -> Response {
@@ -313,6 +361,7 @@ function main() -> i32 {
     bodies_become_structs();
     middleware_is_a_handler();
     answers_are_made();
+    async_handlers_are_handlers();
     echo("routing: ok");
 
     let site = router()
