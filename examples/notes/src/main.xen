@@ -1,4 +1,4 @@
-grab { router, listen, logger, html, Request, Response } from "luxid";
+grab { router, get, listen, logger, html, Request, Response } from "luxid";
 grab { routes as notes } from "controllers/notes";
 grab { open, execute } from "std::db";
 
@@ -12,7 +12,7 @@ function main() -> i32 {
     execute(database, "create table if not exists notes (id integer primary key, title text not null)");
 
     let site = router()
-        .get("/", home)
+        .add(get("/", home))
         .nest("/api/notes", notes(database))
         .layer(logger);
 

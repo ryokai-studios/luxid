@@ -10,8 +10,78 @@ export struct Route {
     handler: fn(Request) -> Response
 }
 
-# Routes, and the middleware around all of them. Every function here gives a new router
-# and leaves the old one as it is.
+# A route for any method. In `pattern`, `:name` stands for any one part of a path, and
+# `*name` at the end for all that is left.
+export function route(method: string, pattern: string, handler: fn(Request) -> Response) -> Route {
+    if (!starts_with(pattern, "/")) panic("the route {pattern} has to start with /");
+
+    return Route {
+        method: method,
+        pattern: pattern,
+        layers: [],
+        handler: handler
+    };
+}
+
+export function get(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("GET", pattern, handler);
+}
+
+export function post(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("POST", pattern, handler);
+}
+
+export function put(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("PUT", pattern, handler);
+}
+
+export function patch(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("PATCH", pattern, handler);
+}
+
+export function delete(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("DELETE", pattern, handler);
+}
+
+# Puts a middleware around one route, inside those that it has already.
+export function with(route: Route, middleware: fn(Request) -> Response) -> Route {
+    let mut changed = route;
+    changed.layers = append(route.layers, middleware);
+
+    return changed;
+}
+
+# Puts a middleware around each of these routes, outside those that they have already.
+export function all_with(routes: list<Route>, middleware: fn(Request) -> Response) -> list<Route> {
+    let mut changed: list<Route> = [];
+
+    for (route in routes) {
+        let mut wrapped = route;
+        wrapped.layers = [middleware] + route.layers;
+        changed = append(changed, wrapped);
+    }
+
+    return changed;
+}
+
+# The same routes below `prefix`.
+export function under(prefix: string, routes: list<Route>) -> list<Route> {
+    if (!starts_with(prefix, "/")) panic("the prefix {prefix} has to start with /");
+
+    let base = ends_with(prefix, "/") ? slice(prefix, 0, len(prefix) - 1) : prefix;
+    let mut moved: list<Route> = [];
+
+    for (route in routes) {
+        let mut below = route;
+        below.pattern = len(base) > 0 && route.pattern == "/" ? base : base + route.pattern;
+        moved = append(moved, below);
+    }
+
+    return moved;
+}
+
+# The routes of a site, and the middleware around all of them. Every function here gives a
+# new router and leaves the old one as it is.
 export struct Router {
     routes: list<Route>,
     layers: list<fn(Request) -> Response>
@@ -24,77 +94,28 @@ export function router() -> Router {
     };
 }
 
-# Adds a route. In `pattern`, `:name` stands for any one part of a path, and `*name` at the
-# end for all that is left.
-export function route(router: Router, method: string, pattern: string, handler: fn(Request) -> Response) -> Router {
-    if (!starts_with(pattern, "/")) panic("the route {pattern} has to start with /");
-
+export function add(router: Router, route: Route) -> Router {
     return Router {
-        routes: append(router.routes, Route {
-            method: method,
-            pattern: pattern,
-            layers: [],
-            handler: handler
-        }),
+        routes: append(router.routes, route),
         layers: router.layers
     };
 }
 
-export function get(router: Router, pattern: string, handler: fn(Request) -> Response) -> Router {
-    return route(router, "GET", pattern, handler);
+# Adds the routes of a controller below `prefix`.
+export function nest(router: Router, prefix: string, routes: list<Route>) -> Router {
+    return Router {
+        routes: router.routes + under(prefix, routes),
+        layers: router.layers
+    };
 }
 
-export function post(router: Router, pattern: string, handler: fn(Request) -> Response) -> Router {
-    return route(router, "POST", pattern, handler);
-}
-
-export function put(router: Router, pattern: string, handler: fn(Request) -> Response) -> Router {
-    return route(router, "PUT", pattern, handler);
-}
-
-export function patch(router: Router, pattern: string, handler: fn(Request) -> Response) -> Router {
-    return route(router, "PATCH", pattern, handler);
-}
-
-export function delete(router: Router, pattern: string, handler: fn(Request) -> Response) -> Router {
-    return route(router, "DELETE", pattern, handler);
-}
-
-# Puts a middleware around every route of the router, also those added later. The first one
-# added is the first to see a request. Around the router that is served, middleware also
-# sees requests that no route matches.
+# Puts a middleware around the whole site, also around routes added later and answers to
+# requests that no route matches. The first one added is the first to see a request.
 export function layer(router: Router, middleware: fn(Request) -> Response) -> Router {
     return Router {
         routes: router.routes,
         layers: append(router.layers, middleware)
     };
-}
-
-# Adds the routes of another router below `prefix`. Its middleware stays around them only.
-export function nest(router: Router, prefix: string, other: Router) -> Router {
-    if (len(prefix) > 0 && !starts_with(prefix, "/")) panic("the prefix {prefix} has to start with /");
-
-    let base = ends_with(prefix, "/") ? slice(prefix, 0, len(prefix) - 1) : prefix;
-    let mut routes = router.routes;
-
-    for (route in other.routes) {
-        routes = append(routes, Route {
-            method: route.method,
-            pattern: len(base) > 0 && route.pattern == "/" ? base : base + route.pattern,
-            layers: other.layers + route.layers,
-            handler: route.handler
-        });
-    }
-
-    return Router {
-        routes: routes,
-        layers: router.layers
-    };
-}
-
-# Adds the routes of another router as they are.
-export function merge(router: Router, other: Router) -> Router {
-    return nest(router, "", other);
 }
 
 struct Entry {

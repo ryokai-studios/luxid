@@ -18,7 +18,7 @@ export struct Request {
     body: bytes,
     # Who asked, as an address and a port.
     peer: string,
-    # What middleware leaves for the handlers after it; see `with`.
+    # What middleware leaves for the handlers after it; see `with_value`.
     values: map<string, string>,
     # The middleware and the handler that answer this, and which of them is next.
     chain: list<fn(Request) -> Response>,
@@ -66,8 +66,8 @@ export function value(request: Request, name: string) -> string {
 }
 
 # The same request with a value for the handlers after this one:
-# `request.with("user", id).next()`.
-export function with(request: Request, name: string, value: string) -> Request {
+# `request.with_value("user", id).next()`.
+export function with_value(request: Request, name: string, value: string) -> Request {
     let mut values: map<string, string> = {};
     for (known, kept in request.values) values[known] = kept;
     values[name] = value;

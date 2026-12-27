@@ -1,4 +1,4 @@
-grab { router, text, json, html, empty, redirect, listen, test_request, Router, Request, Response } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, empty, redirect, listen, test_request, Router, Request, Response } from "luxid";
 grab { spawn } from "std::task";
 grab { sleep_millis } from "std::time";
 grab { connect, read, write, close, timeout } from "std::net";
@@ -46,19 +46,19 @@ function crash(request: Request) -> Response {
 
 function routes_are_found() -> null {
     let site = router()
-        .get("/", named("home"))
-        .get("/files/*path", fn(request: Request) -> Response => text(request.param("path")))
-        .get("/users/:id", fn(request: Request) -> Response => text("user " + request.param("id")))
-        .get("/users/me", named("me"))
-        .post("/users", named("made"))
-        .get("/users/:id/posts/new", named("new post"))
-        .get("/users/:id/posts/:post", fn(request: Request) -> Response => text(request.param("id") + "-" + request.param("post")));
+        .add(get("/", named("home")))
+        .add(get("/files/*path", fn(request: Request) -> Response => text(request.param("path"))))
+        .add(get("/users/:id", fn(request: Request) -> Response => text("user " + request.param("id"))))
+        .add(get("/users/me", named("me")))
+        .add(post("/users", named("made")))
+        .add(get("/users/:id/posts/new", named("new post")))
+        .add(get("/users/:id/posts/:post", fn(request: Request) -> Response => text(request.param("id") + "-" + request.param("post"))));
 
     check("root", ask(site, "GET", "/"), "200 home");
     check("a named part", ask(site, "GET", "/users/7"), "200 user 7");
     check("the exact route comes first", ask(site, "GET", "/users/me"), "200 me");
     check("the exact part comes first, added before", ask(site, "GET", "/users/7/posts/new"), "200 new post");
-    check("and added after", ask(router().get("/:a/*b", named("all")).get("/:a/:b", named("part")).get("/:a/b", named("exact")), "GET", "/x/b"), "200 exact");
+    check("and added after", ask(router().add(get("/:a/*b", named("all"))).add(get("/:a/:b", named("part"))).add(get("/:a/b", named("exact"))), "GET", "/x/b"), "200 exact");
     check("two named parts", ask(site, "GET", "/users/7/posts/9"), "200 7-9");
     check("the rest of a path", ask(site, "GET", "/files/a/b.txt"), "200 a/b.txt");
     check("an encoded part", ask(site, "GET", "/users/a%2Fb%20c"), "200 user a/b c");
@@ -73,7 +73,7 @@ function routes_are_found() -> null {
 }
 
 function mistakes_in_routes_are_errors() -> null {
-    let same = router().get("/a/:x", named("1")).get("/a/:y", named("2"));
+    let same = router().add(get("/a/:x", named("1"))).add(get("/a/:y", named("2")));
     try {
         ask(same, "GET", "/a/1");
         check_true("two routes for the same paths are refused", false);
@@ -82,41 +82,52 @@ function mistakes_in_routes_are_errors() -> null {
     }
 
     try {
-        router().get("a", named("1"));
+        router().add(get("a", named("1")));
         check_true("a route without / is refused", false);
     } catch (error) {
         check("a route without /", error.message, "the route a has to start with /");
     }
 }
 
-function routers_nest() -> null {
-    let posts = router().get("/", named("posts")).get("/:id", named("post")).layer(wrap("p"));
-    let api = router().nest("/posts", posts).get("/health", named("ok")).layer(wrap("api"));
-    let site = router().nest("/api", api).merge(router().get("/about", named("about"))).layer(wrap("site"));
+function posts() -> list<Route> {
+    return [
+        get("/", named("posts")),
+        get("/:id", named("post")),
+        delete("/:id", named("gone")).with(wrap("admin")).with(wrap("last"))
+    ];
+}
+
+function api() -> list<Route> {
+    return ([get("/health", named("ok"))] + under("/posts", posts().all_with(wrap("p")))).all_with(wrap("api"));
+}
+
+function routes_nest() -> null {
+    let site = router().nest("/api", api()).nest("/", [get("/about", named("about"))]).layer(wrap("site"));
 
     check("a nested root", ask(site, "GET", "/api/posts"), "200 site(api(p(posts)))");
     check("a nested part", ask(site, "GET", "/api/posts/1"), "200 site(api(p(post)))");
+    check("middleware of one route", ask(site, "DELETE", "/api/posts/1"), "200 site(api(p(admin(last(gone)))))");
     check("beside it", ask(site, "GET", "/api/health"), "200 site(api(ok))");
-    check("merged", ask(site, "GET", "/about"), "200 site(about)");
+    check("below nothing", ask(site, "GET", "/about"), "200 site(about)");
     check("outer middleware sees a 404", ask(site, "GET", "/x"), "404 site({{\"error\":\"Not Found\"}})");
 }
 
 function gate(request: Request) -> Response {
     if (request.query("key", "") != "secret") return empty(401);
 
-    return request.with("user", "ama").next();
+    return request.with_value("user", "ama").next();
 }
 
 function middleware_is_a_handler() -> null {
     let site = router()
-        .get("/me", fn(request: Request) -> Response => text(request.value("user")))
-        .get("/crash", crash)
+        .add(get("/me", fn(request: Request) -> Response => text(request.value("user"))))
+        .add(get("/crash", crash))
         .layer(gate);
 
     check("it can answer itself", ask(site, "GET", "/me"), "401 ");
     check("it can pass a value on", ask(site, "GET", "/me?key=secret"), "200 ama");
 
-    let guarded = router().get("/crash", crash).layer(wrap("saw"));
+    let guarded = router().add(get("/crash", crash)).layer(wrap("saw"));
     check("a crash is a 500 that middleware sees", ask(guarded, "GET", "/crash"), "500 saw({{\"error\":\"Internal Server Error\"}})");
 }
 
@@ -269,17 +280,17 @@ function a_slow_handler_holds_up_nobody(address: string) -> null {
 function main() -> i32 {
     routes_are_found();
     mistakes_in_routes_are_errors();
-    routers_nest();
+    routes_nest();
     middleware_is_a_handler();
     answers_are_made();
     echo("routing: ok");
 
     let site = router()
-        .get("/", named("home"))
-        .get("/head", named("head"))
-        .post("/echo", echo_back)
-        .get("/slow", slow)
-        .get("/crash", crash);
+        .add(get("/", named("home")))
+        .add(get("/head", named("head")))
+        .add(post("/echo", echo_back))
+        .add(get("/slow", slow))
+        .add(get("/crash", crash));
     let server = listen("127.0.0.1:0", { idle_ms: 400 });
     spawn(fn() -> null => server.serve(site));
 
