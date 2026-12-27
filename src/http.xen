@@ -1,10 +1,12 @@
 grab { split, trim, lower, slice, starts_with, from_bytes, parse_i64 } from "std::text";
 grab { slice as cut, index_of_from, from_list } from "std::bytes";
 grab { read, write } from "std::net";
-grab { monotonic_millis } from "std::time";
+grab { monotonic_millis, unix_seconds } from "std::time";
 grab { Request } from "request";
 grab { Response, fail } from "response";
 grab { position_in, parse_url_query, hex_digit } from "url";
+grab { is_token } from "words";
+grab { http_date } from "date";
 
 const HEAD_LIMIT: i32 = 16384;
 const LINE_LIMIT: i32 = 1024;
@@ -90,22 +92,6 @@ function is_clean(data: bytes, end: i32) -> bool {
     return true;
 }
 
-# Whether this can be a method or the name of a header.
-function is_name(text: string) -> bool {
-    let data = bytes(text);
-
-    for (i in range(0, len(data))) {
-        let byte = data[i];
-        let letter = byte >= 65 && byte <= 90 || byte >= 94 && byte <= 122;
-        let digit = byte >= 48 && byte <= 57;
-        let sign = byte == 33 || byte >= 35 && byte <= 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 124 || byte == 126;
-
-        if (!letter && !digit && !sign) return false;
-    }
-
-    return len(text) > 0;
-}
-
 function is_number(text: string) -> bool {
     let data = bytes(text);
     for (i in range(0, len(data))) if (data[i] < 48 || data[i] > 57) return false;
@@ -137,7 +123,7 @@ function headers_of(lines: list<string>) -> map<string, string> {
         let name = colon < 0 ? "" : lower(slice(line, 0, colon));
         let once = name == "host" || name == "content-length" || name == "transfer-encoding";
 
-        if (!is_name(name) || once && contains(headers, name)) return { "": "" };
+        if (!is_token(name) || once && contains(headers, name)) return { "": "" };
 
         let value = trim(slice(line, colon + 1, len(line)));
         if (contains(headers, name)) {
@@ -283,7 +269,7 @@ export function read_request(connection: i64, peer: string, start: bytes, body_l
 
     let lines = split(text_of(cut(buffer, 0, end)), "\r\n");
     let words = split(lines[0], " ");
-    if (len(words) != 3 || !is_name(words[0])) return refused(400);
+    if (len(words) != 3 || !is_token(words[0])) return refused(400);
     if (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") return refused(starts_with(words[2], "HTTP/") ? 505 : 400);
 
     let modern = words[2] == "HTTP/1.1";
@@ -395,6 +381,7 @@ export function write_response(connection: i64, response: Response, without_body
     let mut head = "HTTP/1.1 {response.status} {reason_of(response.status)}\r\n";
 
     for (header in response.headers) head += header[0] + ": " + header[1] + "\r\n";
+    head += "Date: " + http_date(unix_seconds()) + "\r\n";
     if (!bodiless) head += "Content-Length: {len(response.body)}\r\n";
     head += keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
 

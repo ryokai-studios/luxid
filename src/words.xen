@@ -1,0 +1,15 @@
+# Whether this can be a method, or the name of a header or a cookie.
+export function is_token(text: string) -> bool {
+    let data = bytes(text);
+
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        let letter = byte >= 65 && byte <= 90 || byte >= 94 && byte <= 122;
+        let digit = byte >= 48 && byte <= 57;
+        let sign = byte == 33 || byte >= 35 && byte <= 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 124 || byte == 126;
+
+        if (!letter && !digit && !sign) return false;
+    }
+
+    return len(text) > 0;
+}
