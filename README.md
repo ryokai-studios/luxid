@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.6 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs a Xenith newer than 0.8.6. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -82,7 +82,11 @@ function show(request: Request) -> Response {
 | `request.param("id")` | a part of the path that the route names |
 | `request.query("page", "1")` | a value after the `?`, or the second one |
 | `request.header("accept", "")` | a header, by its name in lower case |
+| `request.cookie("theme", "light")` | a cookie |
+| `request.session("user", "")` | a value in the [session](#sessions) |
 | `request.read_json<User>()` | the JSON in the body as a `User` |
+| `request.read_form<SignUp>()` | the form in the body as a `SignUp` |
+| `request.read_query<Search>()` | everything after the `?` as a `Search` |
 | `request.read_text()` | an `Outcome` with the body as text |
 | `request.method`, `path`, `body`, `peer` | as they came |
 
@@ -106,11 +110,106 @@ Without an age the client gets `{"error": "age is missing"}`, and with the wrong
 value `{"error": "tags[0]: expected a string, found a number"}`. Fields with a default and
 those of type `Option` may be missing.
 
+## Forms
+
+`read_form` makes a struct from a form in the same way:
+
+```xenith
+struct SignUp {
+    name: string,
+    age: i32,
+    email: Option<string>,
+    newsletter: bool = false,
+    topics: list<string> = []
+}
+
+function sign_up(request: Request) -> Response {
+    let form = request.read_form<SignUp>();
+
+    return redirect("/welcome");
+}
+```
+
+- What doesn't fit is a 422, such as `age: expected a whole number, found "abc"`.
+- Browsers leave out a box that isn't ticked, so give a `bool` the default `false`.
+- A `list` gets every value with its name, as from several boxes. An empty field is `None` for
+  an `Option`.
+- A body of another kind is a 415. Forms with files don't work yet.
+
 ## Responses
 
 `text`, `html` and `json` answer 200 with a body, `empty(204)` only a status, `redirect(to)`
 303, and `fail(404, "message")` an error as `{"error": "message"}`. `with_status(201)` and
 `with_header(name, value)` change one.
+
+`html` takes the text as it is. Put `escape_html(name)` around every value that a visitor could
+have written, or they can add scripts to your page.
+
+## Cookies
+
+```xenith
+return html(page)
+    .with_cookie("theme", "dark", { max_age: 31536000 })
+    .without_cookie("banner");
+```
+
+| Option | Default | |
+|---|---|---|
+| `max_age` | 0 | seconds to keep it; 0 is until the browser closes |
+| `path` | `"/"` | the part of the site that gets it |
+| `secure` | `true` | only sent over HTTPS |
+| `http_only` | `true` | scripts on the page can't read it |
+| `same_site` | `SameSite::Lax` | `Strict`, `Lax` or `None`: whether requests from other sites have it |
+
+Chrome takes `secure` cookies from `localhost` and `127.0.0.1` without HTTPS. Safari doesn't, so
+use `secure: false` there while you develop. A cookie with another `path` needs
+`forget_cookie(name, options)` with the same options, instead of `without_cookie`.
+
+## Sessions
+
+A session remembers who is there. Put its middleware around the site, with a secret of at least
+32 characters that isn't in your code:
+
+```xenith
+let secret = variable("SESSION_SECRET")[0];    # `get` of `std::env`
+
+let site = router()
+    .add(get("/", home))
+    .layer(sessions(secret, {}));
+```
+
+Handlers read it from the request, and change it on the response:
+
+```xenith
+redirect("/").with_session("user", "7")
+request.session("user", "")
+redirect("/").without_session()
+```
+
+- Everything is in a signed cookie. It works with several `workers` and after a restart, and
+  nobody can change it. **Visitors can read their own**, so don't put secrets there.
+- It holds about 2 KB. More than fits in a cookie is an error.
+- It lasts 14 days, or `max_age` seconds, and starts again when it is used in its second half.
+- `without_session` ends it in that browser. A copy that someone took works until it is too
+  old. Only a new secret ends all sessions.
+- Other options are `name`, the name of the cookie, and `secure`.
+
+[`examples/accounts`](examples/accounts) has a whole site with accounts, and passwords from
+`std::crypto`. Start it with `SESSION_SECRET=$(openssl rand -hex 32) xenith run`.
+
+## Files
+
+```xenith
+.nest("/assets", files("public", {}))
+```
+
+This answers `/assets/site.css` with `public/site.css`. Browsers keep files, and ask each time
+whether they changed. With `{ max_age: 3600 }` they don't ask for an hour. `file("page.html")` is one file as a response.
+
+- Nothing outside the folder can be asked for, and neither can names that start with a dot.
+  Links in the folder are followed.
+- A folder isn't listed, and has no `index.html` by itself.
+- Files are read whole, so this isn't for large videos.
 
 ## Async handlers
 
@@ -181,4 +280,6 @@ tests run with `xenith run` in [`tests`](tests).
 
 ## Limits
 
-- There are no cookies, static files, forms or WebSockets yet.
+- There are no uploads, templates or WebSockets yet.
+- Nothing limits how often someone can try to sign in. Leave that to a proxy, or count it
+  yourself. Each try takes 32 MB for a moment.
