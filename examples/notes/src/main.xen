@@ -1,0 +1,21 @@
+grab { router, listen, logger, html, Request, Response } from "luxid";
+grab { routes as notes } from "controllers/notes";
+grab { open, execute } from "std::db";
+
+function home(request: Request) -> Response {
+    return html("<h1>Notes</h1><p>Try <a href=\"/api/notes\">/api/notes</a>.</p>");
+}
+
+function main() -> i32 {
+    let server = listen("127.0.0.1:8080", {});
+    let database = open("notes.db");
+    execute(database, "create table if not exists notes (id integer primary key, title text not null)");
+
+    let site = router()
+        .get("/", home)
+        .nest("/api/notes", notes(database))
+        .layer(logger);
+
+    server.serve(site);
+    return 0;
+}

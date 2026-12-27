@@ -1,0 +1,101 @@
+grab { router, json, empty, fail, Router, Request, Response } from "luxid";
+grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
+grab { get as field, as_string, Value } from "std::json";
+grab { parse_i64 } from "std::text";
+
+struct Note {
+    id: i64,
+    title: string
+}
+
+# Every route of this controller. `main` decides where they are.
+export function routes(database: i64) -> Router {
+    return router()
+        .get("/", fn(request: Request) -> Response => index(database))
+        .post("/", fn(request: Request) -> Response => create(database, request))
+        .get("/:id", fn(request: Request) -> Response => show(database, request))
+        .delete("/:id", fn(request: Request) -> Response => remove(database, request));
+}
+
+function index(database: i64) -> Response {
+    let query = prepare(database, "select id, title from notes order by id");
+    let mut notes: list<Note> = [];
+
+    while (step(query)) {
+        notes = append(notes, Note {
+            id: column_i64(query, 0),
+            title: column_string(query, 1)
+        });
+    }
+    finalize(query);
+
+    return json(notes);
+}
+
+function create(database: i64, request: Request) -> Response {
+    let title = title_in(request);
+    if (title == "") return fail(422, "a note needs a title");
+
+    let query = prepare(database, "insert into notes (title) values (?) returning id");
+    bind_string(query, 1, title);
+    step(query);
+    let id = column_i64(query, 0);
+    finalize(query);
+
+    return json(Note {
+        id: id,
+        title: title
+    }).with_status(201);
+}
+
+# The title in the JSON that the client sent, or nothing if it isn't there.
+function title_in(request: Request) -> string {
+    return match request.read_json() {
+        Pass(body) => text_in(body, "title")
+        Fail(error) => ""
+    };
+}
+
+function text_in(body: Value, name: string) -> string {
+    return match field(body, name) {
+        Pass(value) => match as_string(value) {
+            Pass(text) => text
+            Fail(error) => ""
+        }
+        Fail(error) => ""
+    };
+}
+
+function id_in(request: Request) -> i64 {
+    return match parse_i64(request.param("id")) {
+        Some(id) => id
+        None => 0i64
+    };
+}
+
+function show(database: i64, request: Request) -> Response {
+    let query = prepare(database, "select id, title from notes where id = ?");
+    bind_i64(query, 1, id_in(request));
+
+    if (!step(query)) {
+        finalize(query);
+        return fail(404, "there is no such note");
+    }
+
+    let note = Note {
+        id: column_i64(query, 0),
+        title: column_string(query, 1)
+    };
+    finalize(query);
+
+    return json(note);
+}
+
+function remove(database: i64, request: Request) -> Response {
+    let query = prepare(database, "delete from notes where id = ?");
+    bind_i64(query, 1, id_in(request));
+    step(query);
+    finalize(query);
+
+    return empty(204);
+}
