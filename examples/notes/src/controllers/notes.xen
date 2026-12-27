@@ -1,10 +1,14 @@
 grab { get, post, delete, json, empty, fail, Route, Request, Response } from "luxid";
 grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
-grab { get as field, as_string, Value } from "std::json";
 grab { parse_i64 } from "std::text";
 
 struct Note {
     id: i64,
+    title: string
+}
+
+# What a client sends to make a note.
+struct NewNote {
     title: string
 }
 
@@ -34,37 +38,19 @@ function index(database: i64) -> Response {
 }
 
 function create(database: i64, request: Request) -> Response {
-    let title = title_in(request);
-    if (title == "") return fail(422, "a note needs a title");
+    let note = request.read_json<NewNote>();
+    if (note.title == "") return fail(422, "a note needs a title");
 
     let query = prepare(database, "insert into notes (title) values (?) returning id");
-    bind_string(query, 1, title);
+    bind_string(query, 1, note.title);
     step(query);
     let id = column_i64(query, 0);
     finalize(query);
 
     return json(Note {
         id: id,
-        title: title
+        title: note.title
     }).with_status(201);
-}
-
-# The title in the JSON that the client sent, or nothing if it isn't there.
-function title_in(request: Request) -> string {
-    return match request.read_json() {
-        Pass(body) => text_in(body, "title")
-        Fail(error) => ""
-    };
-}
-
-function text_in(body: Value, name: string) -> string {
-    return match field(body, name) {
-        Pass(value) => match as_string(value) {
-            Pass(text) => text
-            Fail(error) => ""
-        }
-        Fail(error) => ""
-    };
 }
 
 function id_in(request: Request) -> i64 {
