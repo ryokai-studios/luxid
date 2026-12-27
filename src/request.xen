@@ -1,10 +1,12 @@
 grab { from_bytes, TextError } from "std::text";
-grab { parse, Value, JsonError } from "std::json";
 grab { Outcome } from "std::outcome";
 grab { write_stderr_line } from "std::io";
 grab { Response, fail } from "response";
 grab { parse_url_query, position_in } from "url";
-grab { slice } from "std::text";
+grab { slice, starts_with } from "std::text";
+
+# How an error starts that is about what the client sent.
+const BAD_BODY: string = "bad body: ";
 
 # What a client asked for.
 export struct Request {
@@ -26,7 +28,7 @@ export struct Request {
 }
 
 # Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
-# so that every middleware before it sees that.
+# so that every middleware before it sees that. One about the body is a 422.
 export function next(request: Request) -> Response {
     let handler = request.chain[request.position];
     let mut inner = request;
@@ -35,6 +37,9 @@ export function next(request: Request) -> Response {
     try {
         return handler(inner);
     } catch (error) {
+        if (starts_with(error.message, BAD_BODY)) {
+            return fail(422, slice(error.message, len(BAD_BODY), len(error.message)));
+        }
         write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
     }
 
@@ -82,15 +87,27 @@ export function read_text(request: Request) -> Outcome<string, TextError> {
     return from_bytes(request.body);
 }
 
-export function read_json(request: Request) -> Outcome<Value, JsonError> {
-    return match from_bytes(request.body) {
-        Pass(text) => parse(text)
-        Fail(error) => Outcome<Value, JsonError>::Fail(JsonError {
-            code: error.code,
-            message: error.message,
-            help: error.help
-        })
+# Makes a value of the wanted type from the JSON in the body: `read_json<User>()`. If that
+# doesn't fit, the client gets a 422 that says why, unless the handler catches the error.
+export function read_json<T>(request: Request) -> T {
+    let text = match from_bytes(request.body) {
+        Pass(text) => text
+        Fail(error) => bad_body("it isn't UTF-8 text")
     };
+
+    try {
+        return json_decode<T>(text);
+    } catch (error) {
+        bad_body(error.message);
+    }
+
+    # Never reached: `bad_body` always raises, but a function has to end in a `return`.
+    return json_decode<T>(text);
+}
+
+function bad_body(problem: string) -> string {
+    panic(BAD_BODY + problem);
+    return "";
 }
 
 # A request that no client sent, to try a router without a server:

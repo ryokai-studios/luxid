@@ -38,6 +38,35 @@ function wrap(name: string) -> fn(Request) -> Response {
     };
 }
 
+struct NewUser {
+    name: string,
+    age: i32,
+    tags: list<string> = []
+}
+
+function create(request: Request) -> Response {
+    let user = request.read_json<NewUser>();
+
+    return text("{user.name} {user.age} {len(user.tags)}");
+}
+
+function sent(body: string) -> string {
+    let site = router().add(post("/users", create)).layer(wrap("saw"));
+    let answer = site.handle(test_request("POST", "/users", body));
+
+    return "{answer.status} {answer.body_text()}";
+}
+
+function bodies_become_structs() -> null {
+    let whole = "{{\"name\":\"Ama\",\"age\":30,\"tags\":[\"a\"]}}";
+    check("a body", sent(whole), "200 saw(Ama 30 1)");
+    check("a default", sent("{{\"name\":\"Ama\",\"age\":30}}"), "200 saw(Ama 30 0)");
+    check("a missing field", sent("{{\"name\":\"Ama\"}}"), "422 saw({{\"error\":\"age is missing\"}})");
+    check("a wrong type", sent("{{\"name\":1}}"), "422 saw({{\"error\":\"name: expected a string, found a number\"}})");
+    check("not JSON", sent("name=Ama"), "422 saw({{\"error\":\"not valid JSON at line 1, column 1\"}})");
+    check("no body", sent(""), "422 saw({{\"error\":\"not valid JSON: it ends too early\"}})");
+}
+
 function crash(request: Request) -> Response {
     let items = [1];
 
@@ -281,6 +310,7 @@ function main() -> i32 {
     routes_are_found();
     mistakes_in_routes_are_errors();
     routes_nest();
+    bodies_become_structs();
     middleware_is_a_handler();
     answers_are_made();
     echo("routing: ok");
