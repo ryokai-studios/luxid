@@ -170,18 +170,19 @@ function changed_sessions_are_nobody() -> null {
     check("nonsense", show(with_sent(site, "/", "session=.")), "200 nobody 0");
 }
 
+# The clock of sessions has whole seconds, so there is one to spare at each step.
 function sessions_end_and_are_renewed() -> null {
-    let site = shop().add(get("/kept", fn(request: Request) -> Response => text("").with_header("Cache-Control", "max-age=60"))).layer(sessions(SECRET, { max_age: 4, secure: false }));
+    let site = shop().add(get("/kept", fn(request: Request) -> Response => text("").with_header("Cache-Control", "max-age=60"))).layer(sessions(SECRET, { max_age: 6, secure: false }));
     let start = sent_back(with_sent(site, "/in", ""));
 
     check("not renewed yet", header_of(with_sent(site, "/", start), "Set-Cookie"), "");
-    sleep_millis(3100i64);
+    sleep_millis(4100i64);
 
     let later = with_sent(site, "/", start);
     check("still there", show(later), "200 7 0");
     check_true("and renewed", starts_with(header_of(later, "Set-Cookie"), "session=") && !contains(header_of(later, "Set-Cookie"), "Secure"));
     check("not where caches keep it", header_of(with_sent(site, "/kept", start), "Set-Cookie"), "");
-    sleep_millis(1500i64);
+    sleep_millis(2100i64);
 
     check("over", show(with_sent(site, "/", start)), "200 nobody 0");
     check("the new one isn't", show(with_sent(site, "/", sent_back(later))), "200 7 0");
