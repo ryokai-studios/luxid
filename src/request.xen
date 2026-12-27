@@ -2,11 +2,15 @@ grab { from_bytes, TextError } from "std::text";
 grab { Outcome } from "std::outcome";
 grab { write_stderr_line } from "std::io";
 grab { Response, fail } from "response";
-grab { parse_url_query, position_in } from "url";
+grab { parse_url_query, parse_fields, position_in } from "url";
 grab { slice, starts_with, split, trim, lower } from "std::text";
 
 # How an error starts that is about what the client sent.
 const BAD_BODY: string = "bad body: ";
+const WRONG_KIND: string = "wrong kind of body: ";
+
+# How a browser sends a form without files.
+const FORM: string = "application/x-www-form-urlencoded";
 
 # What a client asked for.
 export struct Request {
@@ -15,6 +19,8 @@ export struct Request {
     # The parts of the path that the route names, as `id` in `/users/:id`.
     params: map<string, string>,
     queries: map<string, string>,
+    # The query as it came, without the `?`.
+    raw_query: string,
     # By name, in lower case.
     headers: map<string, string>,
     body: bytes,
@@ -28,7 +34,7 @@ export struct Request {
 }
 
 # Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
-# so that every middleware before it sees that. One about the body is a 422.
+# so that every middleware before it sees that. One about what the client sent is a 422 or 415.
 export function next(request: Request) -> Response {
     let handler = request.chain[request.position];
     let mut inner = request;
@@ -39,6 +45,9 @@ export function next(request: Request) -> Response {
     } catch (error) {
         if (starts_with(error.message, BAD_BODY)) {
             return fail(422, slice(error.message, len(BAD_BODY), len(error.message)));
+        }
+        if (starts_with(error.message, WRONG_KIND)) {
+            return fail(415, slice(error.message, len(WRONG_KIND), len(error.message)));
         }
         write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
     }
@@ -116,6 +125,33 @@ export function read_json<T>(request: Request) -> T {
     }
 }
 
+# Makes a struct from the form in the body: `read_form<SignUp>()`. Texts become the types of
+# its fields. What doesn't fit is a 422, as for `read_json`.
+export function read_form<T>(request: Request) -> T {
+    let kind = request.header("content-type", FORM);
+    if (lower(trim(split(kind, ";")[0])) != FORM) panic(WRONG_KIND + "expected " + FORM);
+
+    let text = match from_bytes(request.body) {
+        Pass(text) => text
+        Fail(error) => bad_body("it isn't UTF-8 text")
+    };
+
+    return fields_to<T>(text);
+}
+
+# The same for what is after the `?` in the address: `read_query<Search>()`.
+export function read_query<T>(request: Request) -> T {
+    return fields_to<T>(request.raw_query);
+}
+
+function fields_to<T>(text: string) -> T {
+    try {
+        return fields_decode<T>(parse_fields(text));
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
 function bad_body(problem: string) -> string {
     panic(BAD_BODY + problem);
 }
@@ -124,12 +160,14 @@ function bad_body(problem: string) -> string {
 # `site.handle(test_request("GET", "/users/7", ""))`.
 export function test_request(method: string, address: string, body: string) -> Request {
     let question = position_in(address, "?");
+    let raw_query = question < 0 ? "" : slice(address, question + 1, len(address));
 
     return Request {
         method: method,
         path: question < 0 ? address : slice(address, 0, question),
         params: {},
-        queries: parse_url_query(question < 0 ? "" : slice(address, question + 1, len(address))),
+        queries: parse_url_query(raw_query),
+        raw_query: raw_query,
         headers: {},
         body: bytes(body),
         peer: "test",

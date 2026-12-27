@@ -56,6 +56,28 @@ export function position_in(text: string, part: string) -> i32 {
     };
 }
 
+# The most fields that a form may have, so that nobody can keep the server busy with them.
+const MOST_FIELDS: i32 = 1000;
+
+# Every value in `a=1&b=2&b=3`, by name.
+export function parse_fields(text: string) -> map<string, list<string>> {
+    let mut fields: map<string, list<string>> = {};
+    let parts = split(text, "&");
+    if (len(parts) > MOST_FIELDS) panic("there are more than {MOST_FIELDS} fields");
+
+    for (part in parts) {
+        if (len(part) == 0) skip;
+
+        let equals = position_in(part, "=");
+        let name = decode_url(equals < 0 ? part : slice(part, 0, equals), true);
+        let value = equals < 0 ? "" : decode_url(slice(part, equals + 1, len(part)), true);
+
+        fields[name] = contains(fields, name) ? append(fields[name], value) : [value];
+    }
+
+    return fields;
+}
+
 # The values in `a=1&b=2`. The first of several with one name counts.
 export function parse_url_query(text: string) -> map<string, string> {
     let mut values: map<string, string> = {};

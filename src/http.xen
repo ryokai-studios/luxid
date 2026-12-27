@@ -30,6 +30,7 @@ function no_request() -> Request {
         path: "",
         params: {},
         queries: {},
+        raw_query: "",
         headers: {},
         body: bytes(""),
         peer: "",
@@ -288,9 +289,10 @@ export function read_request(connection: i64, peer: string, start: bytes, body_l
 
     let question = position_in(target, "?");
     let path = question < 0 ? target : slice(target, 0, question);
+    let raw_query = question < 0 ? "" : slice(target, question + 1, len(target));
     let mut queries: map<string, string> = {};
     try {
-        queries = parse_url_query(question < 0 ? "" : slice(target, question + 1, len(target)));
+        queries = parse_url_query(raw_query);
     } catch (error) {
         return refused(400);
     }
@@ -325,6 +327,7 @@ export function read_request(connection: i64, peer: string, start: bytes, body_l
             path: path,
             params: {},
             queries: queries,
+            raw_query: raw_query,
             headers: headers,
             body: body.data,
             peer: peer,

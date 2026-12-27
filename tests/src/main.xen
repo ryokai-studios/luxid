@@ -1,4 +1,4 @@
-grab { router, get, post, delete, under, Route, text, json, html, empty, redirect, listen, test_request, Router, Request, Response, SameSite, Cookie } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, SameSite, Cookie } from "luxid";
 grab { http_date } from "luxid/date";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
@@ -66,6 +66,42 @@ function bodies_become_structs() -> null {
     check("a wrong type", sent("{{\"name\":1}}"), "422 saw({{\"error\":\"name: expected a string, found a number\"}})");
     check("not JSON", sent("name=Ama"), "422 saw({{\"error\":\"not valid JSON at line 1, column 1\"}})");
     check("no body", sent(""), "422 saw({{\"error\":\"not valid JSON: it ends too early\"}})");
+}
+
+struct SignUp {
+    name: string,
+    age: i32,
+    email: Option<string>,
+    newsletter: bool = false,
+    topics: list<string> = []
+}
+
+struct Search {
+    words: string = "",
+    page: i32 = 1
+}
+
+function posted(kind: string, body: string) -> string {
+    let site = router().add(post("/", fn(request: Request) -> Response => json(request.read_form<SignUp>())));
+
+    return show(site.handle(test_request("POST", "/", body).with_header("Content-Type", kind)));
+}
+
+function forms_become_structs() -> null {
+    let form = "application/x-www-form-urlencoded";
+
+    check("a form", posted(form, "name=Ama+B%26%C3%A9&age=30&email=&newsletter=on&topics=a&topics=b&extra=1"), "200 {{\"name\":\"Ama B&é\",\"age\":30,\"newsletter\":true,\"topics\":[\"a\",\"b\"]}}");
+    check("a form with a charset", posted(form + "; charset=UTF-8", "name=a&age=1&email=x"), "200 {{\"name\":\"a\",\"age\":1,\"email\":\"x\",\"newsletter\":false,\"topics\":[]}}");
+    check("a field that doesn't fit", posted(form, "name=a&age=x"), "422 {{\"error\":\"age: expected a whole number, found \\\"x\\\"\"}}");
+    check("a field that isn't there", posted(form, ""), "422 {{\"error\":\"name is missing\"}}");
+    check("a wrong %", posted(form, "name=%zz&age=1"), "422 {{\"error\":\"a % is not followed by two hexadecimal digits\"}}");
+    check("too many fields", posted(form, repeated("a=1&", 10)), "422 {{\"error\":\"there are more than 1000 fields\"}}");
+    check("another kind", posted("application/json", "{{}}"), "415 {{\"error\":\"expected application/x-www-form-urlencoded\"}}");
+
+    let site = router().add(get("/", fn(request: Request) -> Response => json(request.read_query<Search>())));
+    check("a query", ask(site, "GET", "/?words=a+b&page=2"), "200 {{\"words\":\"a b\",\"page\":2}}");
+    check("no query", ask(site, "GET", "/"), "200 {{\"words\":\"\",\"page\":1}}");
+    check("a wrong query", ask(site, "GET", "/?page=two"), "422 {{\"error\":\"page: expected a whole number, found \\\"two\\\"\"}}");
 }
 
 async function look_up(name: string) -> string {
@@ -217,6 +253,8 @@ struct Person {
 function answers_are_made() -> null {
     check("json", json(Person { name: "Ama", age: 3 }).body_text(), "{{\"name\":\"Ama\",\"age\":3}}");
     check("html", html("<p>").headers[0][1], "text/html; charset=utf-8");
+
+    check("text in HTML", escape_html("<a href=\"x\">'&amp;"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;amp;");
 
     let moved = redirect("/new");
     check("a redirect", "{moved.status} " + moved.headers[0][1], "303 /new");
@@ -425,6 +463,7 @@ function main() -> i32 {
     middleware_is_a_handler();
     answers_are_made();
     async_handlers_are_handlers();
+    forms_become_structs();
     cookies_are_read_and_set();
     dates_are_written();
     echo("routing: ok");

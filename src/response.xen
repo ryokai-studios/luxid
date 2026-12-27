@@ -1,4 +1,4 @@
-grab { from_bytes } from "std::text";
+grab { from_bytes, replace } from "std::text";
 grab { is_token } from "words";
 
 # What a handler answers. Make one with `text`, `json` or another function here.
@@ -22,6 +22,17 @@ export function text(body: string) -> Response {
 
 export function html(body: string) -> Response {
     return response_of("text/html; charset=utf-8", body);
+}
+
+# A text that is safe between tags and in quotes: `<` becomes `&lt;`. Use it for every value in
+# HTML that a client could have written.
+export function escape_html(text: string) -> string {
+    return text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;");
 }
 
 # Any value as JSON: a struct, a list, a map.
