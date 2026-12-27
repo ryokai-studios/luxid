@@ -1,0 +1,120 @@
+grab { bind, accept, close, timeout, local_address, peer_address } from "std::net";
+grab { spawn, workers } from "std::task";
+grab { sleep_millis } from "std::time";
+grab { server as tls_server, secure } from "std::tls";
+grab { write_stderr_line } from "std::io";
+grab { Router, Site, prepare_site, answer_with } from "router";
+grab { fail } from "response";
+grab { read_request, write_response, reason_of } from "http";
+
+export struct Options {
+    # Processes that share the work, each on a processor core of its own.
+    workers: i32 = 1,
+    # The files of a certificate and its key, for HTTPS.
+    certificate: string = "",
+    key: string = "",
+    # The largest body a request may have, in bytes.
+    body_limit: i32 = 1048576,
+    # How long a client may be silent, and how long a whole request may take to arrive.
+    idle_ms: i64 = 30000,
+    request_ms: i64 = 60000
+}
+
+export struct Server {
+    # Where it listens, as an address and a port.
+    address: string,
+    listener: i64,
+    # The TLS server, or 0.
+    context: i64,
+    options: Options
+}
+
+function no_context(message: string) -> i64 {
+    panic("HTTPS: {message}");
+
+    return 0i64;
+}
+
+# Starts to listen, and starts the workers. Open databases after this, so that each worker
+# has a connection of its own.
+export function listen(address: string, options: Options) -> Server {
+    let mut context = 0i64;
+    if (options.certificate != "") {
+        context = match tls_server(options.certificate, options.key) {
+            Pass(made) => made
+            Fail(error) => no_context(error.message)
+        };
+    }
+
+    let listener = bind(address, 1024i64);
+    let bound = local_address(listener);
+    let scheme = context == 0i64 ? "http" : "https";
+    write_stderr_line("listening on {scheme}://{bound}");
+
+    if (options.workers > 1) workers(options.workers);
+
+    return Server {
+        address: bound,
+        listener: listener,
+        context: context,
+        options: options
+    };
+}
+
+# Answers requests with this router, and never returns.
+export function serve(server: Server, router: Router) -> null {
+    let site = prepare_site(router);
+
+    while (true) {
+        try {
+            let connection = accept(server.listener);
+            spawn(fn() -> null => serve_connection(server, site, connection));
+        } catch (error) {
+            # Such as too many open connections, which others will close.
+            write_stderr_line("luxid: {error.message}");
+            sleep_millis(50i64);
+        }
+    }
+}
+
+function serve_connection(server: Server, site: Site, connection: i64) -> null {
+    # An error here is a client that left or is too slow, which needs no answer.
+    try {
+        timeout(connection, server.options.idle_ms, server.options.idle_ms);
+
+        if (server.context == 0i64 || is_secure(server.context, connection)) {
+            answer_all(server, site, connection);
+        }
+    } catch (error) {
+    }
+
+    close(connection);
+}
+
+function is_secure(context: i64, connection: i64) -> bool {
+    return match secure(context, connection) {
+        Pass(done) => true
+        Fail(error) => false
+    };
+}
+
+function answer_all(server: Server, site: Site, connection: i64) -> null {
+    let peer = peer_address(connection);
+    let mut left = bytes("");
+
+    while (true) {
+        let arrival = read_request(connection, peer, left, server.options.body_limit, server.options.request_ms);
+        if (arrival.closed) return;
+
+        if (arrival.refused != 0) {
+            write_response(connection, fail(arrival.refused, reason_of(arrival.refused)), false, false);
+            return;
+        }
+
+        let request = arrival.request;
+        write_response(connection, answer_with(site, request), request.method == "HEAD", arrival.keep);
+
+        if (!arrival.keep) return;
+        left = arrival.left;
+    }
+}
