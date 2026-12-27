@@ -1,0 +1,87 @@
+grab { from_bytes } from "std::text";
+
+# What a handler answers. Make one with `text`, `json` or another function here.
+export struct Response {
+    status: i32,
+    headers: list<tuple<string, string>>,
+    body: bytes
+}
+
+function response_of(kind: string, body: string) -> Response {
+    return Response {
+        status: 200,
+        headers: [("Content-Type", kind)],
+        body: bytes(body)
+    };
+}
+
+export function text(body: string) -> Response {
+    return response_of("text/plain; charset=utf-8", body);
+}
+
+export function html(body: string) -> Response {
+    return response_of("text/html; charset=utf-8", body);
+}
+
+# Any value as JSON: a struct, a list, a map.
+export function json<T>(value: T) -> Response {
+    return Response {
+        status: 200,
+        headers: [("Content-Type", "application/json")],
+        body: bytes(json_encode(value))
+    };
+}
+
+# Only a status, such as 204.
+export function empty(status: i32) -> Response {
+    return Response {
+        status: status,
+        headers: [],
+        body: bytes("")
+    };
+}
+
+# Sends the browser to another address, which it asks for with GET.
+export function redirect(address: string) -> Response {
+    return empty(303).with_header("Location", address);
+}
+
+struct Failure {
+    error: string
+}
+
+# An error as JSON: `{"error": "..."}`. Luxid answers its own errors with this too.
+export function fail(status: i32, message: string) -> Response {
+    return json(Failure { error: message }).with_status(status);
+}
+
+export function with_status(response: Response, status: i32) -> Response {
+    return Response {
+        status: status,
+        headers: response.headers,
+        body: response.body
+    };
+}
+
+export function with_header(response: Response, name: string, value: string) -> Response {
+    # A line break would let whoever wrote the value add headers of their own.
+    let data = bytes(name + value);
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        if (byte < 32 && byte != 9 || byte == 127) panic("the header {name} has a character that isn't allowed");
+    }
+
+    return Response {
+        status: response.status,
+        headers: append(response.headers, (name, value)),
+        body: response.body
+    };
+}
+
+# The body as text, for tests and middleware.
+export function body_text(response: Response) -> string {
+    return match from_bytes(response.body) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}
