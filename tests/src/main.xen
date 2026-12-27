@@ -1,0 +1,295 @@
+grab { router, text, json, html, empty, redirect, listen, test_request, Router, Request, Response } from "luxid";
+grab { spawn } from "std::task";
+grab { sleep_millis } from "std::time";
+grab { connect, read, write, close, timeout } from "std::net";
+grab { from_bytes, starts_with, ends_with, split } from "std::text";
+
+# Run with `xenith run`. It stops at the first check that fails.
+
+function check(name: string, found: string, expected: string) -> null {
+    if (found == expected) return;
+
+    panic("{name}\n  found:    {found}\n  expected: {expected}");
+}
+
+function check_true(name: string, holds: bool) -> null {
+    if (!holds) panic("{name}");
+}
+
+function show(response: Response) -> string {
+    let body = response.body_text();
+
+    return "{response.status} {body}";
+}
+
+function ask(site: Router, method: string, path: string) -> string {
+    return show(site.handle(test_request(method, path, "")));
+}
+
+function named(name: string) -> fn(Request) -> Response {
+    return fn(request: Request) -> Response => text(name);
+}
+
+function wrap(name: string) -> fn(Request) -> Response {
+    return fn(request: Request) -> Response {
+        let inner = request.next();
+
+        return text(name + "(" + inner.body_text() + ")").with_status(inner.status);
+    };
+}
+
+function crash(request: Request) -> Response {
+    let items = [1];
+
+    return text("{items[5]}");
+}
+
+function routes_are_found() -> null {
+    let site = router()
+        .get("/", named("home"))
+        .get("/files/*path", fn(request: Request) -> Response => text(request.param("path")))
+        .get("/users/:id", fn(request: Request) -> Response => text("user " + request.param("id")))
+        .get("/users/me", named("me"))
+        .post("/users", named("made"))
+        .get("/users/:id/posts/new", named("new post"))
+        .get("/users/:id/posts/:post", fn(request: Request) -> Response => text(request.param("id") + "-" + request.param("post")));
+
+    check("root", ask(site, "GET", "/"), "200 home");
+    check("a named part", ask(site, "GET", "/users/7"), "200 user 7");
+    check("the exact route comes first", ask(site, "GET", "/users/me"), "200 me");
+    check("the exact part comes first, added before", ask(site, "GET", "/users/7/posts/new"), "200 new post");
+    check("and added after", ask(router().get("/:a/*b", named("all")).get("/:a/:b", named("part")).get("/:a/b", named("exact")), "GET", "/x/b"), "200 exact");
+    check("two named parts", ask(site, "GET", "/users/7/posts/9"), "200 7-9");
+    check("the rest of a path", ask(site, "GET", "/files/a/b.txt"), "200 a/b.txt");
+    check("an encoded part", ask(site, "GET", "/users/a%2Fb%20c"), "200 user a/b c");
+    check("a wrong encoding", ask(site, "GET", "/users/%4"), "400 {{\"error\":\"Bad Request\"}}");
+    check("no such route", ask(site, "GET", "/nothing"), "404 {{\"error\":\"Not Found\"}}");
+    check("an empty part", ask(site, "GET", "/users/"), "404 {{\"error\":\"Not Found\"}}");
+    check("another method", ask(site, "DELETE", "/users/7"), "405 {{\"error\":\"Method Not Allowed\"}}");
+    check("HEAD is like GET", ask(site, "HEAD", "/users/7"), "200 user 7");
+
+    let refused = site.handle(test_request("DELETE", "/users", ""));
+    check("the allowed methods", refused.headers[1][0] + ": " + refused.headers[1][1], "Allow: POST");
+}
+
+function mistakes_in_routes_are_errors() -> null {
+    let same = router().get("/a/:x", named("1")).get("/a/:y", named("2"));
+    try {
+        ask(same, "GET", "/a/1");
+        check_true("two routes for the same paths are refused", false);
+    } catch (error) {
+        check("two routes for the same paths", error.message, "the route GET /a/:y is there twice");
+    }
+
+    try {
+        router().get("a", named("1"));
+        check_true("a route without / is refused", false);
+    } catch (error) {
+        check("a route without /", error.message, "the route a has to start with /");
+    }
+}
+
+function routers_nest() -> null {
+    let posts = router().get("/", named("posts")).get("/:id", named("post")).layer(wrap("p"));
+    let api = router().nest("/posts", posts).get("/health", named("ok")).layer(wrap("api"));
+    let site = router().nest("/api", api).merge(router().get("/about", named("about"))).layer(wrap("site"));
+
+    check("a nested root", ask(site, "GET", "/api/posts"), "200 site(api(p(posts)))");
+    check("a nested part", ask(site, "GET", "/api/posts/1"), "200 site(api(p(post)))");
+    check("beside it", ask(site, "GET", "/api/health"), "200 site(api(ok))");
+    check("merged", ask(site, "GET", "/about"), "200 site(about)");
+    check("outer middleware sees a 404", ask(site, "GET", "/x"), "404 site({{\"error\":\"Not Found\"}})");
+}
+
+function gate(request: Request) -> Response {
+    if (request.query("key", "") != "secret") return empty(401);
+
+    return request.with("user", "ama").next();
+}
+
+function middleware_is_a_handler() -> null {
+    let site = router()
+        .get("/me", fn(request: Request) -> Response => text(request.value("user")))
+        .get("/crash", crash)
+        .layer(gate);
+
+    check("it can answer itself", ask(site, "GET", "/me"), "401 ");
+    check("it can pass a value on", ask(site, "GET", "/me?key=secret"), "200 ama");
+
+    let guarded = router().get("/crash", crash).layer(wrap("saw"));
+    check("a crash is a 500 that middleware sees", ask(guarded, "GET", "/crash"), "500 saw({{\"error\":\"Internal Server Error\"}})");
+}
+
+struct Person {
+    name: string,
+    age: i32
+}
+
+function answers_are_made() -> null {
+    check("json", json(Person { name: "Ama", age: 3 }).body_text(), "{{\"name\":\"Ama\",\"age\":3}}");
+    check("html", html("<p>").headers[0][1], "text/html; charset=utf-8");
+
+    let moved = redirect("/new");
+    check("a redirect", "{moved.status} " + moved.headers[0][1], "303 /new");
+
+    try {
+        text("").with_header("X", "a\r\nSet-Cookie: b");
+        check_true("a line break in a header is refused", false);
+    } catch (error) {
+        check("a line break in a header", error.message, "the header X has a character that isn't allowed");
+    }
+
+    let request = test_request("GET", "/?a=1&b=x+y%21&a=2&c", "");
+    check("queries", request.query("a", "") + "," + request.query("b", "") + "," + request.query("c", "-") + "," + request.query("d", "-"), "1,x y!,,-");
+}
+
+# --- Over connections ---
+
+# Everything that comes back for these bytes, until the server closes the connection.
+function talk(address: string, sent: list<string>) -> string {
+    let connection = connect(address);
+    let mut answer = bytes("");
+
+    timeout(connection, 5000i64, 5000i64);
+    try {
+        for (part in sent) {
+            write(connection, bytes(part));
+            if (len(sent) > 1) sleep_millis(15i64);
+        }
+
+        while (true) {
+            let part = read(connection, 65536i64);
+            if (len(part) == 0) stop;
+            answer += part;
+        }
+    } catch (error) {
+        # The server may close while this side still writes.
+    }
+    close(connection);
+
+    return match from_bytes(answer) {
+        Pass(text) => text
+        Fail(error) => "not text"
+    };
+}
+
+function status_of(answer: string) -> string {
+    let words = split(answer, " ");
+
+    return len(words) > 1 ? words[1] : "none";
+}
+
+function echo_back(request: Request) -> Response {
+    return match request.read_text() {
+        Pass(body) => text(request.method + " " + body)
+        Fail(error) => empty(400)
+    };
+}
+
+function slow(request: Request) -> Response {
+    sleep_millis(1500i64);
+
+    return text("slow");
+}
+
+function repeated(part: string, doublings: i32) -> string {
+    let mut all = part;
+    for (i in range(0, doublings)) all = all + all;
+
+    return all;
+}
+
+function requests_are_read(address: string) -> null {
+    let host = "Host: a\r\n";
+    let last = "Connection: close\r\n\r\n";
+
+    check(
+        "a whole answer",
+        talk(address, ["GET / HTTP/1.1\r\n" + host + last]),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhome"
+    );
+    check_true("in pieces", ends_with(talk(address, ["PO", "ST /echo HT", "TP/1.1\r\nHost: a\r\nContent-Le", "ngth: 5\r\nConnection: close\r", "\n\r", "\nhe", "llo"]), "POST hello"));
+
+    let two = talk(address, ["GET / HTTP/1.1\r\n" + host + "\r\nGET /head HTTP/1.1\r\n" + host + last]);
+    check_true("two at once", len(split(two, "HTTP/1.1 ")) == 3);
+
+    let head = talk(address, ["HEAD / HTTP/1.1\r\n" + host + last]);
+    check_true("HEAD has no body", ends_with(head, "\r\n\r\n") && contains(head, "Content-Length: 4\r\n"));
+
+    check_true("in chunks", ends_with(talk(address, ["POST /echo HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n" + last + "3;x=y\r\nabc\r\n", "A\r\n01234", "56789\r", "\n0\r\nTrailer: x\r\n\r\n"]), "POST abc0123456789"));
+
+    let large = repeated("0123456789abcdef", 15);
+    check_true("a large body", ends_with(talk(address, ["POST /echo HTTP/1.1\r\n" + host + "Content-Length: {len(large)}\r\n" + last + large]), large));
+    check("an old client", status_of(talk(address, ["GET / HTTP/1.0\r\n\r\n"])), "200");
+    check_true("waiting to be told to go on", starts_with(talk(address, ["POST /echo HTTP/1.1\r\n" + host + "Expect: 100-continue\r\nContent-Length: 2\r\n" + last, "ok"]), "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"));
+}
+
+function wrong_requests_are_refused(address: string) -> null {
+    let start = "POST /echo HTTP/1.1\r\nHost: a\r\n";
+    let cases = [
+        ("nonsense", "hello\r\n\r\n", "400"),
+        ("no host", "GET / HTTP/1.1\r\n\r\n", "400"),
+        ("two hosts", "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "400"),
+        ("another version", "GET / HTTP/2.0\r\nHost: a\r\n\r\n", "505"),
+        ("a space before the colon", "GET / HTTP/1.1\r\nHost : a\r\n\r\n", "400"),
+        ("a header over two lines", "GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n", "400"),
+        ("a line that only ends with a newline", "GET / HTTP/1.1\r\nHost: a\nX: b\r\n\r\n", "400"),
+        ("a length and chunks", start + "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400"),
+        ("two lengths", start + "Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd", "400"),
+        ("a length below zero", start + "Content-Length: -1\r\n\r\n", "400"),
+        ("a length with a sign", start + "Content-Length: +3\r\n\r\nabc", "400"),
+        ("too large", start + "Content-Length: 99999999\r\n\r\n", "413"),
+        ("a chunk that is too large", start + "Transfer-Encoding: chunked\r\n\r\nFFFFFFF\r\n", "413"),
+        ("a size that is not a number", start + "Transfer-Encoding: chunked\r\n\r\nxyz\r\n", "400"),
+        ("a chunk with a wrong end", start + "Transfer-Encoding: chunked\r\n\r\n3\r\nabcde\r\n", "400"),
+        ("another encoding", start + "Transfer-Encoding: gzip\r\n\r\n", "501"),
+        ("a wrong query", "GET /?a=%zz HTTP/1.1\r\nHost: a\r\n\r\n", "400"),
+        ("a head that never ends", "GET / HTTP/1.1\r\nHost: a\r\nX: " + repeated("aaaaaaaa", 12), "431")
+    ];
+
+    for (wrong in cases) check(wrong[0], status_of(talk(address, [wrong[1]])), wrong[2]);
+}
+
+function a_slow_handler_holds_up_nobody(address: string) -> null {
+    let slow_one = connect(address);
+    write(slow_one, bytes("GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+
+    for (i in range(0, 20)) check("others go on", status_of(talk(address, ["GET / HTTP/1.0\r\n\r\n"])), "200");
+
+    timeout(slow_one, 100i64, 100i64);
+    try {
+        read(slow_one, 10i64);
+        check_true("the slow one is still waiting", false);
+    } catch (error) {
+        check("the slow one", error.message, "the TCP connection took too long");
+    }
+    close(slow_one);
+}
+
+function main() -> i32 {
+    routes_are_found();
+    mistakes_in_routes_are_errors();
+    routers_nest();
+    middleware_is_a_handler();
+    answers_are_made();
+    echo("routing: ok");
+
+    let site = router()
+        .get("/", named("home"))
+        .get("/head", named("head"))
+        .post("/echo", echo_back)
+        .get("/slow", slow)
+        .get("/crash", crash);
+    let server = listen("127.0.0.1:0", { idle_ms: 400 });
+    spawn(fn() -> null => server.serve(site));
+
+    requests_are_read(server.address);
+    wrong_requests_are_refused(server.address);
+    check("a silent client is left", talk(server.address, ["GET / HT"]), "");
+    check("a crash", status_of(talk(server.address, ["GET /crash HTTP/1.0\r\n\r\n"])), "500");
+    check("and the server goes on", status_of(talk(server.address, ["GET / HTTP/1.0\r\n\r\n"])), "200");
+    a_slow_handler_holds_up_nobody(server.address);
+
+    echo("connections: ok");
+    return 0;
+}
