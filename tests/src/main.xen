@@ -1,9 +1,10 @@
-grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, SameSite, Cookie } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, files, file, SameSite, Cookie } from "luxid";
 grab { http_date } from "luxid/date";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
 grab { connect, read, write, close, timeout } from "std::net";
-grab { from_bytes, starts_with, ends_with, split, join } from "std::text";
+grab { from_bytes, starts_with, ends_with, split, slice, join } from "std::text";
+grab { write as write_file, create_dir } from "std::fs";
 
 # Run with `xenith run`. It stops at the first check that fails.
 
@@ -102,6 +103,141 @@ function forms_become_structs() -> null {
     check("a query", ask(site, "GET", "/?words=a+b&page=2"), "200 {{\"words\":\"a b\",\"page\":2}}");
     check("no query", ask(site, "GET", "/"), "200 {{\"words\":\"\",\"page\":1}}");
     check("a wrong query", ask(site, "GET", "/?page=two"), "422 {{\"error\":\"page: expected a whole number, found \\\"two\\\"\"}}");
+}
+
+# The cookie that an answer sets, as a browser sends it back.
+function sent_back(response: Response) -> string {
+    return split(header_of(response, "Set-Cookie"), ";")[0];
+}
+
+function with_sent(site: Router, path: string, cookie: string) -> Response {
+    return site.handle(test_request("GET", path, "").with_header("Cookie", cookie));
+}
+
+const SECRET: string = "0123456789abcdef0123456789abcdef";
+
+function shop() -> Router {
+    return router()
+        .add(get("/", fn(request: Request) -> Response => text(request.session("user", "nobody") + " " + request.session("cart", "0"))))
+        .add(get("/in", fn(request: Request) -> Response => redirect("/").with_session("user", "7").with_status(302)))
+        .add(get("/cart", fn(request: Request) -> Response => text("").with_session("cart", "3")))
+        .add(get("/out", fn(request: Request) -> Response => redirect("/").without_session()))
+        .add(get("/again", fn(request: Request) -> Response => text("").without_session().with_session("user", "8")))
+        .add(get("/large", fn(request: Request) -> Response => text("").with_session("a", repeated("abcdefgh", 9))));
+}
+
+function sessions_are_kept() -> null {
+    let site = shop().layer(sessions(SECRET, {}));
+
+    let first = with_sent(site, "/", "");
+    check("nobody yet", show(first) + header_of(first, "Set-Cookie"), "200 nobody 0");
+
+    let signed_in = with_sent(site, "/in", "");
+    let user = sent_back(signed_in);
+    check_true("its cookie", ends_with(header_of(signed_in, "Set-Cookie"), "; Path=/; SameSite=Lax; Secure; HttpOnly; Max-Age=1209600"));
+
+    let known = with_sent(site, "/", user);
+    check("signed in", show(known) + header_of(known, "Set-Cookie"), "200 7 0");
+    check("beside other cookies", show(with_sent(site, "/", "a=b; " + user)), "200 7 0");
+
+    let both = sent_back(with_sent(site, "/cart", user));
+    check("a value more", show(with_sent(site, "/", both)), "200 7 3");
+    check("another process with the same secret", show(with_sent(shop().layer(sessions(SECRET, {})), "/", both)), "200 7 3");
+
+    let out = with_sent(site, "/out", both);
+    check("signed out", header_of(out, "Set-Cookie"), "session=; Path=/; SameSite=Lax; Secure; HttpOnly; Max-Age=0");
+    check("ended, and begun again", show(with_sent(site, "/", sent_back(with_sent(site, "/again", both)))), "200 8 0");
+
+    check("another secret", show(with_sent(shop().layer(sessions("another 0123456789abcdef01234567", {})), "/", both)), "200 nobody 0");
+    let other = split(both, "=");
+    check("the cookie of another name", show(with_sent(shop().layer(sessions(SECRET, { name: "other" })), "/", "other=" + other[1])), "200 nobody 0");
+    check("one that is too large", show(with_sent(site, "/large", "")), "500 {{\"error\":\"Internal Server Error\"}}");
+}
+
+# Every byte of a cookie counts.
+function changed_sessions_are_nobody() -> null {
+    let site = shop().layer(sessions(SECRET, {}));
+    let whole = sent_back(with_sent(site, "/in", ""));
+    let start = len("session=");
+
+    for (at in range(start, len(whole))) {
+        let letter = slice(whole, at, at + 1);
+        let changed = slice(whole, 0, at) + (letter == "A" ? "B" : "A") + slice(whole, at + 1, len(whole));
+        check("byte {at} changed", show(with_sent(site, "/", changed)), "200 nobody 0");
+        check("cut at {at}", show(with_sent(site, "/", slice(whole, 0, at))), "200 nobody 0");
+    }
+    check("the whole one", show(with_sent(site, "/", whole)), "200 7 0");
+    check("nonsense", show(with_sent(site, "/", "session=.")), "200 nobody 0");
+}
+
+function sessions_end_and_are_renewed() -> null {
+    let site = shop().add(get("/kept", fn(request: Request) -> Response => text("").with_header("Cache-Control", "max-age=60"))).layer(sessions(SECRET, { max_age: 4, secure: false }));
+    let start = sent_back(with_sent(site, "/in", ""));
+
+    check("not renewed yet", header_of(with_sent(site, "/", start), "Set-Cookie"), "");
+    sleep_millis(3100i64);
+
+    let later = with_sent(site, "/", start);
+    check("still there", show(later), "200 7 0");
+    check_true("and renewed", starts_with(header_of(later, "Set-Cookie"), "session=") && !contains(header_of(later, "Set-Cookie"), "Secure"));
+    check("not where caches keep it", header_of(with_sent(site, "/kept", start), "Set-Cookie"), "");
+    sleep_millis(1500i64);
+
+    check("over", show(with_sent(site, "/", start)), "200 nobody 0");
+    check("the new one isn't", show(with_sent(site, "/", sent_back(later))), "200 7 0");
+}
+
+function sessions_need_their_middleware() -> null {
+    check("a session to keep", ask(shop(), "GET", "/in"), "500 {{\"error\":\"Internal Server Error\"}}");
+    check("a session to read", ask(shop(), "GET", "/"), "500 {{\"error\":\"Internal Server Error\"}}");
+
+    try {
+        sessions("short", {});
+        check_true("a short secret is refused", false);
+    } catch (error) {
+        check("a short secret", error.message, "the secret for sessions needs at least 32 characters");
+    }
+}
+
+function files_are_served() -> null {
+    create_dir("public");
+    create_dir("public/css");
+    write_file("public/css/site.css", "a {{}}");
+    write_file("public/page.HTML", "<p>");
+    write_file("public/no ending", "?");
+    write_file("public/.env", "secret");
+    write_file("secret.txt", "secret");
+
+    let site = router()
+        .nest("/assets", files("public", {}))
+        .nest("/kept", files("public", { max_age: 60 }))
+        .add(get("/page", fn(request: Request) -> Response => file("public/page.HTML")));
+    let missing = "404 {{\"error\":\"Not Found\"}}";
+
+    let css = site.handle(test_request("GET", "/assets/css/site.css", ""));
+    check("a file", show(css) + " " + header_of(css, "Content-Type"), "200 a {{}} text/css; charset=utf-8");
+    check("how long", header_of(css, "Cache-Control") + " " + header_of(css, "X-Content-Type-Options"), "no-cache nosniff");
+    check("longer", header_of(site.handle(test_request("GET", "/kept/css/site.css", "")), "Cache-Control"), "max-age=60");
+    check("without an ending", header_of(site.handle(test_request("GET", "/assets/no%20ending", "")), "Content-Type"), "application/octet-stream");
+    check("one file", ask(site, "GET", "/page"), "200 <p>");
+
+    let tag = header_of(css, "ETag");
+    let again = test_request("GET", "/assets/css/site.css", "");
+    check("the same file", show(site.handle(again.with_header("If-None-Match", tag))), "304 ");
+    check("one of several", show(site.handle(again.with_header("If-None-Match", "\"x\", W/" + tag))), "304 ");
+    write_file("public/css/site.css", "b {{}} ");
+    check("a changed file", show(site.handle(again.with_header("If-None-Match", tag))), "200 b {{}} ");
+
+    for (path in ["/assets", "/assets/", "/assets/css", "/assets/none.css", "/assets/.env", "/assets/../secret.txt", "/assets/css/../../secret.txt", "/assets/%2e%2e/secret.txt", "/assets/..%2fsecret.txt", "/assets/%252e%252e/secret.txt", "/assets/css%2Fsite.css", "/assets//css/site.css", "/assets/css\\site.css", "/assets/css/site.css%00", "/assets/./css/site.css"]) {
+        check(path, ask(site, "GET", path), missing);
+    }
+
+    try {
+        files("nowhere", {});
+        check_true("a folder that isn't there is refused", false);
+    } catch (error) {
+        check("a folder that isn't there", error.message, "there is no folder nowhere for files");
+    }
 }
 
 async function look_up(name: string) -> string {
@@ -455,6 +591,15 @@ function a_slow_handler_holds_up_nobody(address: string) -> null {
     close(slow_one);
 }
 
+function files_stay_in_their_folder(address: string) -> null {
+    let status = fn(path: string) -> string => status_of(talk(address, ["GET " + path + " HTTP/1.0\r\n\r\n"]));
+
+    check("a file", status("/assets/css/site.css"), "200");
+    for (path in ["/assets/../secret.txt", "/assets/css/../../secret.txt", "/assets/%2e%2e/secret.txt", "/assets/..%2Fsecret.txt", "/assets/%252e%252e%252fsecret.txt", "/assets//../secret.txt"]) {
+        check(path, status(path), "404");
+    }
+}
+
 function main() -> i32 {
     routes_are_found();
     mistakes_in_routes_are_errors();
@@ -466,6 +611,11 @@ function main() -> i32 {
     forms_become_structs();
     cookies_are_read_and_set();
     dates_are_written();
+    sessions_are_kept();
+    changed_sessions_are_nobody();
+    sessions_need_their_middleware();
+    files_are_served();
+    sessions_end_and_are_renewed();
     echo("routing: ok");
 
     let site = router()
@@ -473,7 +623,8 @@ function main() -> i32 {
         .add(get("/head", named("head")))
         .add(post("/echo", echo_back))
         .add(get("/slow", slow))
-        .add(get("/crash", crash));
+        .add(get("/crash", crash))
+        .nest("/assets", files("public", {}));
     let server = listen("127.0.0.1:0", { idle_ms: 400 });
     spawn(fn() -> null => server.serve(site));
 
@@ -483,6 +634,7 @@ function main() -> i32 {
     check("a crash", status_of(talk(server.address, ["GET /crash HTTP/1.0\r\n\r\n"])), "500");
     check("and the server goes on", status_of(talk(server.address, ["GET / HTTP/1.0\r\n\r\n"])), "200");
     a_slow_handler_holds_up_nobody(server.address);
+    files_stay_in_their_folder(server.address);
 
     echo("connections: ok");
     return 0;

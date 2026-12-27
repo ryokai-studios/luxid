@@ -1,3 +1,5 @@
 target/
 *.db
 *.pem
+tests/public/
+tests/secret.txt
