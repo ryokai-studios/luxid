@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.5 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs Xenith 0.8.6 or newer. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -111,6 +111,27 @@ those of type `Option` may be missing.
 `text`, `html` and `json` answer 200 with a body, `empty(204)` only a status, `redirect(to)`
 303, and `fail(404, "message")` an error as `{"error": "message"}`. `with_status(201)` and
 `with_header(name, value)` change one.
+
+## Async handlers
+
+A handler can be an `async function`. Calls without `await` run at the same time, so this page
+takes as long as the slower of the two:
+
+```xenith
+async function dashboard(request: Request) -> Response {
+    let user = load_user(7);
+    let posts = load_posts(7);
+
+    return json(Dashboard {
+        user: await user,
+        posts: await posts
+    });
+}
+```
+
+Every request has a task of its own, so an ordinary handler that waits doesn't hold up others
+either. It can also start an `async` function without waiting for it, such as
+`send_welcome(user);`. The client gets the answer first, and an error goes to the log.
 
 ## Middleware
 
