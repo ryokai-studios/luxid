@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs a Xenith newer than 0.8.6. Declare it in your project's `xenith.toml`:
+Luxid needs Xenith 0.8.7 or newer. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
