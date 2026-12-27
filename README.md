@@ -5,7 +5,7 @@ and return a response, middleware is a handler too, and each controller brings i
 routes.
 
 ```xenith
-grab { router, listen, logger, text, Request, Response } from "luxid";
+grab { router, get, listen, logger, text, Request, Response } from "luxid";
 grab { routes as users } from "controllers/users";
 
 function home(request: Request) -> Response {
@@ -15,7 +15,7 @@ function home(request: Request) -> Response {
 function main() -> i32 {
     let server = listen("127.0.0.1:8080", {});
     let site = router()
-        .get("/", home)
+        .add(get("/", home))
         .nest("/users", users())
         .layer(logger);
 
@@ -35,21 +35,22 @@ luxid = { path = "~/software/personal/xenith/luxid" }
 
 ## Controllers
 
-A controller is a file with a `routes` function. It doesn't know where it is used; `nest`
+A controller is a file with a `routes` function, which returns a list of its routes. It doesn't know where it is used; `nest`
 decides that.
 
 ```xenith
-grab { router, json, fail, Router, Request, Response } from "luxid";
+grab { get, json, fail, Route, Request, Response } from "luxid";
 
 struct User {
     id: string,
     name: string
 }
 
-export function routes() -> Router {
-    return router()
-        .get("/", index)
-        .get("/:id", show);
+export function routes() -> list<Route> {
+    return [
+        get("/", index),
+        get("/:id", show)
+    ];
 }
 
 function index(request: Request) -> Response {
@@ -64,11 +65,13 @@ function show(request: Request) -> Response {
 }
 ```
 
-- `get`, `post`, `put`, `patch` and `delete` add a route, and `route(method, ...)` one for
+- `get`, `post`, `put`, `patch` and `delete` make a route, and `route(method, ...)` one for
   any other method.
 - `:id` matches one part of a path, and `*rest` at the end all that is left. `/users/me`
   comes before `/users/:id`, whichever was added first.
-- `nest(prefix, router)` and `merge(router)` add the routes of another router.
+- `delete("/:id", remove).with(admin)` puts a middleware around one route.
+- On the site, `add(route)` adds one route and `nest(prefix, routes)` those of a controller.
+- A controller can have others below it: `[...] + under("/:id/comments", comments())`.
 - What handlers need, such as a database, is a parameter of `routes`; see
   [`examples/notes`](examples/notes).
 
@@ -98,13 +101,19 @@ function signed_in(request: Request) -> Response {
     let token = request.header("authorization", "");
     if (token != "secret") return fail(401, "sign in first");
 
-    return request.with("user", "ama").next();
+    return request.with_value("user", "ama").next();
 }
 ```
 
-Handlers after it read `request.value("user")`. `layer(signed_in)` puts it around every
-route of a router. The first one added sees the request first. Middleware around the whole
-site also sees requests that no route matches.
+Handlers after it read `request.value("user")`. There are three places for a middleware:
+
+```xenith
+delete("/:id", remove).with(admin)                    # one route
+.nest("/admin", admin_routes().all_with(signed_in))   # every route of a controller
+.layer(logger)                                        # the whole site
+```
+
+Those around the whole site also see requests that no route matches.
 
 An error in a handler becomes a 500, which middleware sees like any other response. Its
 message goes to the log, not to the client.
