@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.4 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs Xenith 0.8.5 or newer. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -160,8 +160,4 @@ tests run with `xenith run` in [`tests`](tests).
 
 ## Limits
 
-- Names that modules export share one space in Xenith for now. Some in `std::db`, such as
-  `query` and `delete`, are Luxid's too, so rename them when you import them:
-  `grab { delete as delete_row } from "std::db"`. For the same reason, give what your own
-  modules export names that Luxid doesn't have.
 - There are no cookies, static files, forms or WebSockets yet.
