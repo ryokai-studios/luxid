@@ -1,0 +1,13 @@
+grab { html, escape_html, Response } from "luxid";
+
+# A whole page. Both texts are HTML, so escape what a visitor wrote.
+export function page(title: string, content: string) -> Response {
+    return html("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title><link rel=\"stylesheet\" href=\"/assets/site.css\"><main><h1>{title}</h1>{content}</main></html>");
+}
+
+# A page with a form, and what was wrong with it the last time.
+export function form_page(title: string, fields: string, problem: string) -> Response {
+    let shown = problem == "" ? "" : "<p role=\"alert\">" + escape_html(problem) + "</p>";
+
+    return page(title, "{shown}<form method=\"post\">{fields}<button>{title}</button></form>");
+}

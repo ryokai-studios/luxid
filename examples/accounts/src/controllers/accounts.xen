@@ -1,0 +1,98 @@
+grab { get, post, redirect, Route, Request, Response } from "luxid";
+grab { form_page } from "../pages";
+grab { hash_password, check_password } from "std::crypto";
+grab { prepare, bind_string, step, column_i64, column_string, finalize } from "std::db";
+
+const EMAIL: string = "<label>Email <input name=\"email\" type=\"email\" required></label>";
+const NAME: string = "<label>Name <input name=\"name\" required></label>";
+const PASSWORD: string = "<label>Password <input name=\"password\" type=\"password\" required></label>";
+
+struct SignIn {
+    email: string,
+    password: string
+}
+
+struct SignUp {
+    email: string,
+    name: string,
+    password: string
+}
+
+struct Account {
+    id: i64,
+    name: string,
+    password: string
+}
+
+export function routes(database: i64) -> list<Route> {
+    return [
+        get("/sign-in", fn(request: Request) -> Response => sign_in_page("")),
+        post("/sign-in", fn(request: Request) -> Response => sign_in(database, request)),
+        get("/sign-up", fn(request: Request) -> Response => sign_up_page("")),
+        post("/sign-up", fn(request: Request) -> Response => sign_up(database, request)),
+        post("/sign-out", fn(request: Request) -> Response => redirect("/").without_session())
+    ];
+}
+
+function sign_in_page(problem: string) -> Response {
+    return form_page("Sign in", EMAIL + PASSWORD, problem);
+}
+
+function sign_up_page(problem: string) -> Response {
+    return form_page("Sign up", EMAIL + NAME + PASSWORD, problem);
+}
+
+function sign_in(database: i64, request: Request) -> Response {
+    let form = request.read_form<SignIn>();
+    let account = find_account(database, form.email);
+
+    # Without an account this takes as long, and nothing fits.
+    if (!check_password(form.password, account.password)) {
+        return sign_in_page("Wrong email or password").with_status(401);
+    }
+
+    return welcome(account.id, account.name);
+}
+
+function sign_up(database: i64, request: Request) -> Response {
+    let form = request.read_form<SignUp>();
+    if (len(form.password) < 12) return sign_up_page("The password needs 12 characters").with_status(422);
+
+    let hash = hash_password(form.password);
+
+    # Nothing comes back if the address has an account.
+    let query = prepare(database, "insert into accounts (email, name, password) values (?, ?, ?) on conflict do nothing returning id");
+    bind_string(query, 1, form.email);
+    bind_string(query, 2, form.name);
+    bind_string(query, 3, hash);
+    let id = step(query) ? column_i64(query, 0) : 0i64;
+    finalize(query);
+
+    if (id == 0) return sign_up_page("This email has an account").with_status(422);
+
+    return welcome(id, form.name);
+}
+
+# Ends the session that was there, so that nothing of someone else stays in it.
+function welcome(id: i64, name: string) -> Response {
+    return redirect("/")
+        .without_session()
+        .with_session("user", "{id}")
+        .with_session("name", name);
+}
+
+# The account with this address, or one with nothing in it.
+function find_account(database: i64, email: string) -> Account {
+    let query = prepare(database, "select id, name, password from accounts where email = ?");
+    bind_string(query, 1, email);
+
+    let found = step(query);
+    let account = Account {
+        id: found ? column_i64(query, 0) : 0i64,
+        name: found ? column_string(query, 1) : "",
+        password: found ? column_string(query, 2) : ""
+    };
+    finalize(query);
+
+    return account;
+}
