@@ -5,7 +5,10 @@ grab { is_token } from "words";
 export struct Response {
     status: i32,
     headers: list<tuple<string, string>>,
-    body: bytes
+    body: bytes,
+    # What `with_session` and `without_session` ask of the middleware `sessions`.
+    session_changes: list<tuple<string, string>> = [],
+    session_ends: bool = false
 }
 
 function response_of(kind: string, body: string) -> Response {
@@ -128,6 +131,24 @@ export function without_cookie(response: Response, name: string) -> Response {
 # The same for a cookie with these options.
 export function forget_cookie(response: Response, name: string, options: Cookie) -> Response {
     return response.with_header("Set-Cookie", cookie_text(name, "", options) + "; Max-Age=0");
+}
+
+# Keeps a value in the session, for `session` in later requests. The site needs `sessions`.
+export function with_session(response: Response, name: string, value: string) -> Response {
+    let mut changed = response;
+    changed.session_changes = append(response.session_changes, (name, value));
+
+    return changed;
+}
+
+# Ends the session: everything that it has is gone.
+export function without_session(response: Response) -> Response {
+    let nothing: list<tuple<string, string>> = [];
+    let mut changed = response;
+    changed.session_changes = nothing;
+    changed.session_ends = true;
+
+    return changed;
 }
 
 function cookie_text(name: string, value: string, options: Cookie) -> string {

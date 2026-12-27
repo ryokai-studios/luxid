@@ -30,7 +30,10 @@ export struct Request {
     values: map<string, string>,
     # The middleware and the handler that answer this, and which of them is next.
     chain: list<fn(Request) -> Response>,
-    position: i32
+    position: i32,
+    # What `sessions` found in the cookie; see `session`.
+    has_session: bool = false,
+    session_values: map<string, string> = {}
 }
 
 # Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
@@ -84,6 +87,14 @@ export function cookie(request: Request, name: string, otherwise: string) -> str
     }
 
     return otherwise;
+}
+
+# What an earlier response kept in the session, or `otherwise` if there is nothing by this
+# name. Nobody but the site can change that.
+export function session(request: Request, name: string, otherwise: string) -> string {
+    if (!request.has_session) panic("the site has no sessions: add `.layer(sessions(secret, {{}}))`");
+
+    return contains(request.session_values, name) ? request.session_values[name] : otherwise;
 }
 
 # What a middleware before this one left under `name`.

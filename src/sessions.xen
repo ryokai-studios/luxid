@@ -1,0 +1,133 @@
+grab { hmac_sha256, same } from "std::crypto";
+grab { to_base64url, from_base64url } from "std::bytes";
+grab { from_bytes, split } from "std::text";
+grab { unix_seconds } from "std::time";
+grab { Request, next, cookie } from "request";
+grab { Response, Cookie, with_cookie, forget_cookie } from "response";
+
+export struct SessionOptions {
+    # How long a session lasts, in seconds. One that is in use starts again in its second half.
+    max_age: i64 = 1209600i64,
+    # The name of its cookie.
+    name: string = "session",
+    # Only sent over HTTPS.
+    secure: bool = true
+}
+
+# What the cookie holds, as JSON.
+struct Kept {
+    until: i64,
+    values: map<string, string>
+}
+
+# Browsers drop larger cookies.
+const COOKIE_LIMIT: i32 = 4096;
+
+# A middleware that keeps who is there between requests. Handlers read `request.session(name,
+# otherwise)`, and change it with `with_session` and `without_session` on the response. It is
+# all in a cookie, signed with `secret`: clients can read it, but not change it.
+export function sessions(secret: string, options: SessionOptions) -> fn(Request) -> Response {
+    if (len(secret) < 32) panic("the secret for sessions needs at least 32 characters");
+    if (options.max_age < 1) panic("sessions need a max_age above zero");
+
+    let key = bytes(secret);
+
+    return fn(request: Request) -> Response => with_sessions(key, options, request);
+}
+
+function with_sessions(key: bytes, options: SessionOptions, request: Request) -> Response {
+    let sent = request.cookie(options.name, "");
+    let old = read_session(key, options.name, sent);
+
+    let mut inner = request;
+    inner.has_session = true;
+    inner.session_values = old.values;
+    let response = inner.next();
+
+    let nothing: list<tuple<string, string>> = [];
+    let mut done = response;
+    done.session_changes = nothing;
+    done.session_ends = false;
+
+    let mut values: map<string, string> = {};
+    if (!response.session_ends) for (name, value in old.values) values[name] = value;
+    for (change in response.session_changes) values[change[0]] = change[1];
+
+    let how = cookie_options(options);
+    let changed = response.session_ends || len(response.session_changes) > 0;
+
+    if (len(values) == 0) return changed && sent != "" ? done.forget_cookie(options.name, how) : done;
+
+    # Caches may keep an answer with a header for them, and nobody else may get this cookie.
+    let renews = old.until - unix_seconds() < options.max_age / 2 && !is_cached(response);
+    if (!changed && !renews) return done;
+
+    let text = write_session(key, options.name, Kept {
+        until: unix_seconds() + options.max_age,
+        values: values
+    });
+    if (len(options.name) + len(text) > COOKIE_LIMIT) panic("the session is too large for a cookie");
+
+    return done.with_cookie(options.name, text, how);
+}
+
+function cookie_options(options: SessionOptions) -> Cookie {
+    return Cookie {
+        max_age: options.max_age,
+        secure: options.secure
+    };
+}
+
+function is_cached(response: Response) -> bool {
+    for (header in response.headers) if (header[0] == "Cache-Control") return true;
+
+    return false;
+}
+
+# The name of the cookie is signed too, so that one cookie can't take the place of another.
+function signature(key: bytes, name: string, text: string) -> bytes {
+    return hmac_sha256(key, bytes(name + "=" + text));
+}
+
+function write_session(key: bytes, name: string, kept: Kept) -> string {
+    let text = to_base64url(bytes(json_encode(kept)));
+
+    return text + "." + to_base64url(signature(key, name, text));
+}
+
+function no_session() -> Kept {
+    return Kept {
+        until: 0,
+        values: {}
+    };
+}
+
+# What a cookie holds, or an empty session if it isn't ours or is too old.
+function read_session(key: bytes, name: string, sent: string) -> Kept {
+    let parts = split(sent, ".");
+    if (len(parts) != 2) return no_session();
+
+    let signed = match from_base64url(parts[1]) {
+        Some(data) => data
+        None => bytes("")
+    };
+    if (!same(signed, signature(key, name, parts[0]))) return no_session();
+
+    let data = match from_base64url(parts[0]) {
+        Some(data) => data
+        None => bytes("")
+    };
+    let text = match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+
+    try {
+        let kept = json_decode<Kept>(text);
+        if (kept.until > unix_seconds()) return kept;
+    } catch (error) {
+        # Signed with the same secret, but by another version of the site.
+    }
+
+    return no_session();
+}
