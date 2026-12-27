@@ -3,7 +3,7 @@ grab { Outcome } from "std::outcome";
 grab { write_stderr_line } from "std::io";
 grab { Response, fail } from "response";
 grab { parse_url_query, position_in } from "url";
-grab { slice, starts_with } from "std::text";
+grab { slice, starts_with, split, trim, lower } from "std::text";
 
 # How an error starts that is about what the client sent.
 const BAD_BODY: string = "bad body: ";
@@ -61,6 +61,20 @@ export function query(request: Request, name: string, otherwise: string) -> stri
 # A header, by its name in lower case, or `otherwise` if it isn't there.
 export function header(request: Request, name: string, otherwise: string) -> string {
     return contains(request.headers, name) ? request.headers[name] : otherwise;
+}
+
+# A cookie that the browser sent, or `otherwise` if it didn't. Anyone can send any cookie, so
+# use `session` for what has to be true.
+export function cookie(request: Request, name: string, otherwise: string) -> string {
+    if (!contains(request.headers, "cookie")) return otherwise;
+
+    let start = name + "=";
+    for (part in split(request.headers["cookie"], ";")) {
+        let pair = trim(part);
+        if (starts_with(pair, start)) return slice(pair, len(start), len(pair));
+    }
+
+    return otherwise;
 }
 
 # What a middleware before this one left under `name`.
@@ -123,4 +137,16 @@ export function test_request(method: string, address: string, body: string) -> R
         chain: [],
         position: 0
     };
+}
+
+# The same request with a header, for tests.
+export function with_header(request: Request, name: string, value: string) -> Request {
+    let mut headers: map<string, string> = {};
+    for (known, kept in request.headers) headers[known] = kept;
+    headers[lower(name)] = value;
+
+    let mut changed = request;
+    changed.headers = headers;
+
+    return changed;
 }

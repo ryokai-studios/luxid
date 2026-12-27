@@ -1,4 +1,5 @@
 grab { from_bytes } from "std::text";
+grab { is_token } from "words";
 
 # What a handler answers. Make one with `text`, `json` or another function here.
 export struct Response {
@@ -56,11 +57,10 @@ export function fail(status: i32, message: string) -> Response {
 }
 
 export function with_status(response: Response, status: i32) -> Response {
-    return Response {
-        status: status,
-        headers: response.headers,
-        body: response.body
-    };
+    let mut changed = response;
+    changed.status = status;
+
+    return changed;
 }
 
 export function with_header(response: Response, name: string, value: string) -> Response {
@@ -71,11 +71,84 @@ export function with_header(response: Response, name: string, value: string) -> 
         if (byte < 32 && byte != 9 || byte == 127) panic("the header {name} has a character that isn't allowed");
     }
 
-    return Response {
-        status: response.status,
-        headers: append(response.headers, (name, value)),
-        body: response.body
+    let mut changed = response;
+    changed.headers = append(response.headers, (name, value));
+
+    return changed;
+}
+
+# When a browser sends a cookie with requests that come from other sites.
+export enum SameSite {
+    # Never.
+    Strict,
+    # Only when someone follows a link.
+    Lax,
+    # Always. The cookie has to be `secure`.
+    None
+}
+
+# How a browser keeps a cookie.
+export struct Cookie {
+    # In seconds. 0 is until the browser closes.
+    max_age: i64 = 0i64,
+    # The part of the site that gets it.
+    path: string = "/",
+    # Only sent over HTTPS.
+    secure: bool = true,
+    # Scripts on the page can't read it.
+    http_only: bool = true,
+    same_site: SameSite = SameSite::Lax
+}
+
+# Gives the browser a cookie, which it sends with later requests; see `cookie`.
+export function with_cookie(response: Response, name: string, value: string, options: Cookie) -> Response {
+    if (options.max_age < 0) panic("the cookie {name} has a max_age below zero");
+
+    let kept = options.max_age == 0 ? "" : "; Max-Age={options.max_age}";
+
+    return response.with_header("Set-Cookie", cookie_text(name, value, options) + kept);
+}
+
+# Makes the browser forget a cookie that it got with the path `/`.
+export function without_cookie(response: Response, name: string) -> Response {
+    return response.forget_cookie(name, {});
+}
+
+# The same for a cookie with these options.
+export function forget_cookie(response: Response, name: string, options: Cookie) -> Response {
+    return response.with_header("Set-Cookie", cookie_text(name, "", options) + "; Max-Age=0");
+}
+
+function cookie_text(name: string, value: string, options: Cookie) -> string {
+    if (!is_token(name)) panic("the name of the cookie {name} has a character that isn't allowed");
+    if (!is_cookie_text(value)) panic("the value of the cookie {name} has a character that isn't allowed");
+    if (contains(options.path, ";")) panic("the path of the cookie {name} has a character that isn't allowed");
+
+    let same_site = match options.same_site {
+        SameSite::Strict => "Strict"
+        SameSite::Lax => "Lax"
+        SameSite::None => "None"
     };
+    # Browsers ignore such a cookie.
+    if (same_site == "None" && !options.secure) panic("the cookie {name} has to be secure for SameSite::None");
+
+    let mut text = "{name}={value}; Path={options.path}; SameSite={same_site}";
+    if (options.secure) text += "; Secure";
+    if (options.http_only) text += "; HttpOnly";
+
+    return text;
+}
+
+# No spaces, quotes, commas, semicolons or backslashes, and nothing beyond ASCII.
+function is_cookie_text(text: string) -> bool {
+    let data = bytes(text);
+
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        if (byte < 33 || byte > 126 || byte == 34 || byte == 44 || byte == 59 || byte == 92) return false;
+    }
+
+    return true;
 }
 
 # The body as text, for tests and middleware.

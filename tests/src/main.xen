@@ -1,8 +1,9 @@
-grab { router, get, post, delete, under, Route, text, json, html, empty, redirect, listen, test_request, Router, Request, Response } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, empty, redirect, listen, test_request, Router, Request, Response, SameSite, Cookie } from "luxid";
+grab { http_date } from "luxid/date";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
 grab { connect, read, write, close, timeout } from "std::net";
-grab { from_bytes, starts_with, ends_with, split } from "std::text";
+grab { from_bytes, starts_with, ends_with, split, join } from "std::text";
 
 # Run with `xenith run`. It stops at the first check that fails.
 
@@ -231,6 +232,59 @@ function answers_are_made() -> null {
     check("queries", request.query("a", "") + "," + request.query("b", "") + "," + request.query("c", "-") + "," + request.query("d", "-"), "1,x y!,,-");
 }
 
+# The last header with this name, or nothing.
+function header_of(response: Response, name: string) -> string {
+    let mut found = "";
+    for (header in response.headers) if (header[0] == name) found = header[1];
+
+    return found;
+}
+
+function refuses(name: string, make: fn() -> Response, message: string) -> null {
+    let mut found = "nothing was refused";
+    try {
+        make();
+    } catch (error) {
+        found = error.message;
+    }
+
+    check(name, found, message);
+}
+
+function cookies_are_read_and_set() -> null {
+    let request = test_request("GET", "/", "").with_header("Cookie", "a=1; session=x=y; ab=2;a=3; b=");
+    check("cookies", request.cookie("a", "-") + request.cookie("ab", "-") + request.cookie("session", "-") + request.cookie("b", "-") + request.cookie("c", "-"), "12x=y-");
+    check("no cookies", test_request("GET", "/", "").cookie("a", "-"), "-");
+
+    let usual = text("").with_cookie("theme", "dark", {});
+    check("a cookie", header_of(usual, "Set-Cookie"), "theme=dark; Path=/; SameSite=Lax; Secure; HttpOnly");
+
+    let own = text("").with_cookie("theme", "dark", {
+        max_age: 60,
+        path: "/shop",
+        secure: false,
+        http_only: false,
+        same_site: SameSite::Strict
+    });
+    check("one with options", header_of(own, "Set-Cookie"), "theme=dark; Path=/shop; SameSite=Strict; Max-Age=60");
+    check("one to forget", header_of(text("").without_cookie("theme"), "Set-Cookie"), "theme=; Path=/; SameSite=Lax; Secure; HttpOnly; Max-Age=0");
+    check_true("two cookies", len(usual.with_cookie("b", "2", {}).headers) == 3);
+
+    refuses("a semicolon", fn() -> Response => text("").with_cookie("a", "b; Domain=x", {}), "the value of the cookie a has a character that isn't allowed");
+    refuses("a wrong name", fn() -> Response => text("").with_cookie("a=b", "c", {}), "the name of the cookie a=b has a character that isn't allowed");
+    refuses("a wrong path", fn() -> Response => text("").with_cookie("a", "b", { path: "/;x" }), "the path of the cookie a has a character that isn't allowed");
+    refuses("other sites without HTTPS", fn() -> Response => text("").with_cookie("a", "b", { secure: false, same_site: SameSite::None }), "the cookie a has to be secure for SameSite::None");
+}
+
+function dates_are_written() -> null {
+    check("the first date", http_date(0i64), "Thu, 01 Jan 1970 00:00:00 GMT");
+    check("the example of HTTP", http_date(784111777i64), "Sun, 06 Nov 1994 08:49:37 GMT");
+    check("a leap day", http_date(951782400i64), "Tue, 29 Feb 2000 00:00:00 GMT");
+    check("the day after", http_date(951868800i64), "Wed, 01 Mar 2000 00:00:00 GMT");
+    check("the end of a year", http_date(1798761599i64), "Thu, 31 Dec 2026 23:59:59 GMT");
+    check("no leap day", http_date(4107542400i64), "Mon, 01 Mar 2100 00:00:00 GMT");
+}
+
 # --- Over connections ---
 
 # Everything that comes back for these bytes, until the server closes the connection.
@@ -259,6 +313,15 @@ function talk(address: string, sent: list<string>) -> string {
         Pass(text) => text
         Fail(error) => "not text"
     };
+}
+
+# The date is another one every time.
+function without_date(answer: string) -> string {
+    let mut lines: list<string> = [];
+    for (line in split(answer, "\r\n")) if (!starts_with(line, "Date: ")) lines = append(lines, line);
+
+    check_true("one date", len(split(answer, "\r\nDate: ")) == 2);
+    return join(lines, "\r\n");
 }
 
 function status_of(answer: string) -> string {
@@ -293,7 +356,7 @@ function requests_are_read(address: string) -> null {
 
     check(
         "a whole answer",
-        talk(address, ["GET / HTTP/1.1\r\n" + host + last]),
+        without_date(talk(address, ["GET / HTTP/1.1\r\n" + host + last])),
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhome"
     );
     check_true("in pieces", ends_with(talk(address, ["PO", "ST /echo HT", "TP/1.1\r\nHost: a\r\nContent-Le", "ngth: 5\r\nConnection: close\r", "\n\r", "\nhe", "llo"]), "POST hello"));
@@ -362,6 +425,8 @@ function main() -> i32 {
     middleware_is_a_handler();
     answers_are_made();
     async_handlers_are_handlers();
+    cookies_are_read_and_set();
+    dates_are_written();
     echo("routing: ok");
 
     let site = router()
