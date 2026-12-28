@@ -1,5 +1,8 @@
 grab { from_bytes, replace } from "std::text";
 grab { is_token } from "words";
+grab { join } from "std::bytes";
+grab { Stream, new_stream } from "stream";
+grab { Line } from "work";
 
 # What a handler answers. Make one with `text`, `json` or another function here.
 export struct Response {
@@ -8,7 +11,13 @@ export struct Response {
     body: bytes,
     # What `with_session` and `without_session` ask of the middleware `sessions`.
     session_changes: list<tuple<string, string>> = [],
-    session_ends: bool = false
+    session_ends: bool = false,
+    # What writes the body instead, if it comes in pieces, and how many bytes that will be, or
+    # -1. There is at most one.
+    streams: list<fn(Stream) -> null> = [],
+    stream_length: i64 = -1i64,
+    # What takes the connection over, as for a WebSocket. It gets what the client sent already.
+    upgrades: list<fn(Line, bytes) -> null> = []
 }
 
 function response_of(kind: string, body: string) -> Response {
@@ -45,6 +54,22 @@ export function json<T>(value: T) -> Response {
         headers: [("Content-Type", "application/json")],
         body: bytes(json_encode(value))
     };
+}
+
+# An answer in pieces, each sent when it is written:
+# `stream("text/plain", fn(out: Stream) -> null { out.write("one"); })`. The work begins after
+# the middleware is done. An error in it cuts the answer off.
+export function stream(kind: string, work: fn(Stream) -> null) -> Response {
+    return sized_stream(kind, -1i64, work);
+}
+
+# The same if it is known how many bytes there will be, which lets browsers show progress.
+export function sized_stream(kind: string, length: i64, work: fn(Stream) -> null) -> Response {
+    let mut response = empty(200).with_header("Content-Type", kind);
+    response.streams = [work];
+    response.stream_length = length;
+
+    return response;
 }
 
 # Only a status, such as 204.
@@ -183,9 +208,20 @@ function is_cookie_text(text: string) -> bool {
     return true;
 }
 
-# The body as text, for tests and middleware.
+# The whole body. For an answer in pieces, this does the work, so it is only for tests.
+export function body_bytes(response: Response) -> bytes {
+    if (len(response.streams) == 0) return response.body;
+
+    let out = new_stream(-1i64, false, [false]);
+    let work = response.streams[0];
+    work(out);
+
+    return join(out.kept[0]);
+}
+
+# The body as text, for tests.
 export function body_text(response: Response) -> string {
-    return match from_bytes(response.body) {
+    return match from_bytes(response.body_bytes()) {
         Pass(text) => text
         Fail(error) => ""
     };

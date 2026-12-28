@@ -1,0 +1,53 @@
+# What a server is doing, which its connections share.
+export struct Work {
+    # How many requests are being answered.
+    busy: list<i32>,
+    stopping: list<bool>,
+    # How to end each open WebSocket, by its connection.
+    closers: map<string, fn() -> null>
+}
+
+export function new_work() -> Work {
+    return Work {
+        busy: [0],
+        stopping: [false],
+        closers: {}
+    };
+}
+
+# One connection of a server.
+export struct Line {
+    connection: i64,
+    peer: string,
+    work: Work,
+    # Whether it counts in `busy`.
+    counts: list<bool>
+}
+
+export function new_line(connection: i64, peer: string, work: Work) -> Line {
+    return Line {
+        connection: connection,
+        peer: peer,
+        work: work,
+        counts: [false]
+    };
+}
+
+# A request has begun to arrive. The server doesn't stop before it has its answer.
+export function begin(line: Line) -> null {
+    if (line.counts[0]) return;
+
+    let mut counts = line.counts;
+    let mut busy = line.work.busy;
+    counts[0] = true;
+    busy[0] += 1;
+}
+
+export function finish(line: Line) -> null {
+    if (!line.counts[0]) return;
+
+    let mut counts = line.counts;
+    let mut busy = line.work.busy;
+    counts[0] = false;
+    busy[0] -= 1;
+}

@@ -1,0 +1,63 @@
+grab { write as send } from "std::net";
+grab { hex_of } from "words";
+
+# Where an answer goes in pieces; see `stream`.
+export struct Stream {
+    # -1 keeps the pieces in `kept` instead, for tests.
+    connection: i64,
+    # Whether each piece has its size before it.
+    chunked: bool,
+    # These have one item each, which every copy of this shares: the pieces, the bytes so far,
+    # and whether the client is gone.
+    kept: list<list<bytes>>,
+    written: list<i64>,
+    gone: list<bool>,
+    # Whether the server is stopping.
+    stopping: list<bool>
+}
+
+export function new_stream(connection: i64, chunked: bool, stopping: list<bool>) -> Stream {
+    let none: list<bytes> = [];
+
+    return Stream {
+        connection: connection,
+        chunked: chunked,
+        kept: [none],
+        written: [0i64],
+        gone: [false],
+        stopping: stopping
+    };
+}
+
+# Whether to go on: not when the client has left or the server is stopping. Work without an end
+# should ask this each time.
+export function is_open(stream: Stream) -> bool {
+    return !stream.gone[0] && !stream.stopping[0];
+}
+
+# Sends a text at once. If the client has left, this is an error, which ends the work.
+export function write(stream: Stream, text: string) -> null {
+    stream.write_bytes(bytes(text));
+}
+
+export function write_bytes(stream: Stream, data: bytes) -> null {
+    # A piece without bytes would be the end.
+    if (len(data) == 0) return;
+
+    let mut written = stream.written;
+    written[0] += i64(len(data));
+
+    if (stream.connection < 0) {
+        let mut kept = stream.kept;
+        kept[0] = append(kept[0], data);
+        return;
+    }
+
+    try {
+        send(stream.connection, stream.chunked ? bytes(hex_of(len(data)) + "\r\n") + data + bytes("\r\n") : data);
+    } catch (error) {
+        let mut gone = stream.gone;
+        gone[0] = true;
+        panic(error.message);
+    }
+}

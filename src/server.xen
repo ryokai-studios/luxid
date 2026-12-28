@@ -1,11 +1,12 @@
 grab { bind, accept, close, timeout, local_address, peer_address } from "std::net";
-grab { spawn, workers } from "std::task";
-grab { sleep_millis } from "std::time";
+grab { spawn, workers, wait_for_stop } from "std::task";
+grab { sleep_millis, monotonic_millis } from "std::time";
 grab { server as tls_server, secure } from "std::tls";
 grab { write_stderr_line } from "std::io";
 grab { Router, Site, prepare_site, answer_with } from "router";
 grab { fail } from "response";
-grab { read_request, write_response, reason_of } from "http";
+grab { read_request, write_response, write_upgrade, reason_of } from "http";
+grab { Work, Line, new_work, new_line, finish } from "work";
 
 export struct Options {
     # Processes that share the work, each on a processor core of its own.
@@ -17,7 +18,9 @@ export struct Options {
     body_limit: i32 = 1048576,
     # How long a client may be silent, and how long a whole request may take to arrive.
     idle_ms: i64 = 30000,
-    request_ms: i64 = 60000
+    request_ms: i64 = 60000,
+    # How long the requests that are left may take when the server is asked to stop.
+    stop_ms: i64 = 10000
 }
 
 export struct Server {
@@ -61,15 +64,41 @@ export function listen(address: string, options: Options) -> Server {
     };
 }
 
-# Answers requests with this router, and never returns.
+# Answers requests with this router until someone asks the program to stop, as with Ctrl-C.
+# Then it takes no new ones, finishes those that it has, and returns.
 export function serve(server: Server, router: Router) -> null {
     let site = prepare_site(router);
+    let work = new_work();
+    spawn(fn() -> null => accept_all(server, site, work));
 
-    while (true) {
+    wait_for_stop();
+    server.stop(work);
+}
+
+function stop(server: Server, work: Work) -> null {
+    let mut stopping = work.stopping;
+    stopping[0] = true;
+    close(server.listener);
+
+    # A copy, because each of them leaves the map when it is closed.
+    let mut open: list<fn() -> null> = [];
+    for (name, closer in work.closers) open = append(open, closer);
+    for (closer in open) closer();
+
+    if (work.busy[0] > 0) write_stderr_line("stopping, after {work.busy[0]} more");
+
+    let deadline = monotonic_millis() + server.options.stop_ms;
+    while (work.busy[0] > 0 && monotonic_millis() < deadline) sleep_millis(10i64);
+}
+
+function accept_all(server: Server, site: Site, work: Work) -> null {
+    while (!work.stopping[0]) {
         try {
             let connection = accept(server.listener);
-            spawn(fn() -> null => serve_connection(server, site, connection));
+            spawn(fn() -> null => serve_connection(server, site, work, connection));
         } catch (error) {
+            if (work.stopping[0]) return;
+
             # Such as too many open connections, which others will close.
             write_stderr_line("luxid: {error.message}");
             sleep_millis(50i64);
@@ -77,18 +106,31 @@ export function serve(server: Server, router: Router) -> null {
     }
 }
 
-function serve_connection(server: Server, site: Site, connection: i64) -> null {
+function serve_connection(server: Server, site: Site, work: Work, connection: i64) -> null {
+    let line = new_line(connection, address_of(connection), work);
+
     # An error here is a client that left or is too slow, which needs no answer.
     try {
         timeout(connection, server.options.idle_ms, server.options.idle_ms);
 
         if (server.context == 0i64 || is_secure(server.context, connection)) {
-            answer_all(server, site, connection);
+            answer_all(server, site, line);
         }
     } catch (error) {
     }
 
     close(connection);
+    line.finish();
+}
+
+# Who is there, or nothing if they have left already.
+function address_of(connection: i64) -> string {
+    try {
+        return peer_address(connection);
+    } catch (error) {
+    }
+
+    return "";
 }
 
 function is_secure(context: i64, connection: i64) -> bool {
@@ -98,23 +140,35 @@ function is_secure(context: i64, connection: i64) -> bool {
     };
 }
 
-function answer_all(server: Server, site: Site, connection: i64) -> null {
-    let peer = peer_address(connection);
+function answer_all(server: Server, site: Site, line: Line) -> null {
+    let connection = line.connection;
     let mut left = bytes("");
 
     while (true) {
-        let arrival = read_request(connection, peer, left, server.options.body_limit, server.options.request_ms);
+        let arrival = read_request(line, left, server.options.body_limit, server.options.request_ms);
         if (arrival.closed) return;
 
         if (arrival.refused != 0) {
-            write_response(connection, fail(arrival.refused, reason_of(arrival.refused)), false, false);
+            write_response(line, fail(arrival.refused, reason_of(arrival.refused)), false, false, false);
             return;
         }
 
         let request = arrival.request;
-        write_response(connection, answer_with(site, request), request.method == "HEAD", arrival.keep);
+        let response = answer_with(site, request);
 
-        if (!arrival.keep) return;
+        if (len(response.upgrades) > 0) {
+            write_upgrade(connection, response);
+            let work = response.upgrades[0];
+            work(line, arrival.left);
+            return;
+        }
+
+        let keep = arrival.keep && !line.work.stopping[0];
+        if (!write_response(line, response, request.method == "HEAD", arrival.modern, keep)) return;
+
+        line.finish();
+        # It may have been asked to stop while the answer was written.
+        if (line.work.stopping[0]) return;
         left = arrival.left;
     }
 }
