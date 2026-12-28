@@ -1,26 +1,15 @@
-grab { router, get, post, listen, files, file, compress, limit, text, redirect, stream, websocket, Request, Response, Stream, Socket } from "luxid";
+grab { router, get, post, listen, files, file, compress, limit, text, redirect, stream, websocket, room, Request, Response, Stream, Socket, Room } from "luxid";
 grab { create_dir, is_dir } from "std::fs";
 grab { sleep_millis, unix_seconds } from "std::time";
+grab { integer } from "std::random";
 
 # A chat, photos and a clock: open http://127.0.0.1:3000 in two windows.
 
-# Everyone in the chat, by a number.
-struct Room {
-    people: map<string, Socket>,
-    next: list<i32>
-}
-
-function say(room: Room, message: string) -> null {
-    for (name, person in room.people) person.send(message);
-}
-
 function chat(room: Room, socket: Socket) -> null {
-    let mut people = room.people;
-    let mut next = room.next;
-    next[0] += 1;
-    let name = "{next[0]}";
-    people[name] = socket;
-    say(room, "{name} came");
+    let number = integer(1000i64, 9999i64);
+    let name = "guest {number}";
+    room.join(socket);
+    room.send(name + " came");
 
     while (true) {
         let message = match socket.receive_text() {
@@ -29,11 +18,10 @@ function chat(room: Room, socket: Socket) -> null {
         };
         if (!socket.is_open()) stop;
 
-        say(room, name + ": " + message);
+        room.send(name + ": " + message);
     }
 
-    remove(people, name);
-    say(room, "{name} left");
+    room.send(name + " left");
 }
 
 function clock(request: Request) -> Response {
@@ -53,22 +41,19 @@ function add_photo(request: Request) -> Response {
 }
 
 function main() -> i32 {
-    let everyone: map<string, Socket> = {};
-    let room = Room {
-        people: everyone,
-        next: [0]
-    };
+    # Photos may have 10 MB. The two workers share the chat and the limit.
+    let server = listen("127.0.0.1:3000", { workers: 2, body_limit: 10485760 });
+    let everyone = room("chat");
     if (!is_dir("photos")) create_dir("photos");
 
     let site = router()
         .add(get("/", fn(request: Request) -> Response => file("public/index.html")))
         .add(get("/clock", clock))
-        .add(get("/chat", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(room, socket))))
+        .add(get("/chat", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(everyone, socket))))
         .add(post("/photos", add_photo).with(limit({ requests: 10, seconds: 60 })))
         .nest("/photos", files("photos", {}))
         .layer(compress);
 
-    # Photos may have 10 MB.
-    listen("127.0.0.1:3000", { body_limit: 10485760 }).serve(site);
+    server.serve(site);
     return 0;
 }
