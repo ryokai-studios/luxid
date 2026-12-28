@@ -1,13 +1,15 @@
-grab { router, controller, get, post, delete, under, Route, text, json, html, escape_html, empty, fail, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, matches, same, check as passes } from "luxid";
+grab { router, controller, get, post, delete, under, Route, text, json, html, escape_html, empty, fail, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, matches, same, check as passes, jwt, Jwt, claims } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { http_date } from "luxid/date";
 grab { Decimal } from "std::decimal";
 grab { args } from "std::env";
 grab { spawn, wait_all } from "std::task";
-grab { sleep_millis, monotonic_millis } from "std::time";
+grab { sleep_millis, monotonic_millis, unix_seconds } from "std::time";
+grab { to_base64url } from "std::bytes";
+grab { hmac_sha256 } from "std::crypto";
 grab { connect, read, write, close, timeout } from "std::net";
-grab { from_bytes, starts_with, ends_with, split, slice, join } from "std::text";
+grab { from_bytes, replace, starts_with, ends_with, split, slice, join } from "std::text";
 grab { write as write_file, create_dir } from "std::fs";
 
 # Run with `xenith run`. It stops at the first check that fails.
@@ -403,6 +405,120 @@ function files_are_served() -> null {
     }
 }
 
+struct Visitor {
+    user: i64,
+    name: string,
+    is_admin: bool = false
+}
+
+struct Lasting {
+    exp: i64
+}
+
+struct Badge {
+    number: i64
+}
+
+function me(request: Request) -> Response {
+    let visitor: Visitor = request.claims();
+
+    return text("{visitor.user} {visitor.name} {visitor.is_admin}");
+}
+
+function closed_site(tokens: Jwt) -> Router {
+    return router()
+        .nest("/me", [get("/", me)].all_with(tokens.signed_in()))
+        .add(get("/open", me));
+}
+
+# What the site says to this `Authorization` header.
+function sent_with(site: Router, header: string) -> string {
+    return show(site.handle(test_request("GET", "/me", "").with_header("authorization", header)));
+}
+
+const CLOSED: string = "401 {{\"error\":\"sign in first\"}}";
+
+function tokens_are_signed() -> null {
+    let tokens = jwt(SECRET, { max_age: 60 });
+    let site = closed_site(tokens);
+    let token = tokens.sign(Visitor { user: 7, name: "Ama \"é\"" });
+
+    check("a token", sent_with(site, "Bearer " + token), "200 7 Ama \"é\" false");
+    check("in small letters", sent_with(site, "bearer " + token), "200 7 Ama \"é\" false");
+    check("another process with the same secret", sent_with(closed_site(jwt(SECRET, {})), "Bearer " + token), "200 7 Ama \"é\" false");
+
+    let read: Option<Visitor> = tokens.read(token);
+    check("without a request", match read {
+        Some(visitor) => visitor.name
+        None => "nobody"
+    }, "Ama \"é\"");
+
+    let refused = site.handle(test_request("GET", "/me", ""));
+    check("no token", show(refused), CLOSED);
+    check("says how to sign in", header_of(refused, "WWW-Authenticate"), "Bearer");
+    for (wrong in ["", "Bearer", "Bearer ", token, "Basic " + token, "Bearer " + token + "x", "Bearer x" + token, "Bearer a.b.c", "Bearer ..", "Bearer é.é.é"]) check("header {wrong}", sent_with(site, wrong), CLOSED);
+
+    check("a token for something else", sent_with(site, "Bearer " + tokens.sign(Badge { number: 7 })), CLOSED);
+    check("a route without the middleware", ask(site, "GET", "/open"), "500 {{\"error\":\"Internal Server Error\"}}");
+}
+
+# A token with any head and body, with a right signature.
+function forged(head: string, body: string) -> string {
+    let start = to_base64url(bytes(head)) + "." + to_base64url(bytes(body));
+
+    return start + "." + to_base64url(hmac_sha256(bytes(SECRET), bytes(start)));
+}
+
+function wrong_tokens_are_refused() -> null {
+    let site = closed_site(jwt(SECRET, {}));
+    let head = "{{\"alg\":\"HS256\"}}";
+    let start = "{{\"user\":7,\"name\":\"Ama\"";
+    let now = unix_seconds();
+    let later = now + 60;
+    let body = start + ",\"exp\":{later}}}";
+
+    check("one from elsewhere", sent_with(site, "Bearer " + forged(head, body)), "200 7 Ama false");
+    for (other in ["none", "None", "HS512", "RS256", "hs256", ""]) {
+        check("another way: {other}", sent_with(site, "Bearer " + forged("{{\"alg\":\"{other}\"}}", body)), CLOSED);
+    }
+    check("no way", sent_with(site, "Bearer " + forged("{{}}", body)), CLOSED);
+    check("something to understand", sent_with(site, "Bearer " + forged("{{\"alg\":\"HS256\",\"crit\":[\"b64\"]}}", body)), CLOSED);
+
+    check("too old", sent_with(site, "Bearer " + forged(head, start + ",\"exp\":{now}}}")), CLOSED);
+    check("no end", sent_with(site, "Bearer " + forged(head, start + "}}")), CLOSED);
+    check("not yet", sent_with(site, "Bearer " + forged(head, start + ",\"exp\":{later},\"nbf\":{later}}}")), CLOSED);
+    check("no JSON", sent_with(site, "Bearer " + forged(head, "hello")), CLOSED);
+
+    let parts = split(forged(head, body), ".");
+    let changed = body.replace("7", "8");
+    check("a changed body", sent_with(site, "Bearer " + parts[0] + "." + to_base64url(bytes(changed)) + "." + parts[2]), CLOSED);
+    check("no signature", sent_with(site, "Bearer " + parts[0] + "." + parts[1] + "."), CLOSED);
+    check("another secret", sent_with(closed_site(jwt("another 0123456789abcdef01234567", {})), "Bearer " + forged(head, body)), CLOSED);
+
+    let mistakes: list<fn() -> null> = [
+        fn() -> null {
+            jwt("short", {});
+        },
+        fn() -> null {
+            jwt(SECRET, { max_age: 0 });
+        },
+        fn() -> null {
+            jwt(SECRET, {}).sign(Lasting { exp: 1 });
+        }
+    ];
+    for (mistake in mistakes) check_true("a mistake is an error", raises(mistake));
+}
+
+function raises(work: fn() -> null) -> bool {
+    try {
+        work();
+    } catch (error) {
+        return true;
+    }
+
+    return false;
+}
+
 struct Shop {
     name: string
 }
@@ -769,6 +885,8 @@ function main() -> i32 {
     other_sites_are_let_in();
     files_are_served();
     sessions_end_and_are_renewed();
+    tokens_are_signed();
+    wrong_tokens_are_refused();
     too_many_requests_are_refused();
     files_come_with_forms();
     files_are_saved_under_new_names();
