@@ -3,6 +3,7 @@ grab { is_token } from "words";
 grab { join } from "std::bytes";
 grab { Stream, new_stream } from "stream";
 grab { Line } from "work";
+grab { Problem } from "validation";
 
 # What a handler answers. Make one with `text`, `json` or another function here.
 export struct Response {
@@ -93,6 +94,25 @@ struct Failure {
 # An error as JSON: `{"error": "..."}`. Luxid answers its own errors with this too.
 export function fail(status: i32, message: string) -> Response {
     return json(Failure { error: message }).with_status(status);
+}
+
+struct Failures {
+    error: string,
+    errors: map<string, string>
+}
+
+# The same with what is wrong with each field:
+# `{"error": "email is required", "errors": {"email": "email is required"}}`.
+export function fail_with(status: i32, problems: list<Problem>) -> Response {
+    if (len(problems) == 0) panic("`fail_with` needs a problem");
+
+    let mut errors: map<string, string> = {};
+    for (problem in problems) errors[problem.field] = problem.message;
+
+    return json(Failures {
+        error: problems[0].message,
+        errors: errors
+    }).with_status(status);
 }
 
 export function with_status(response: Response, status: i32) -> Response {

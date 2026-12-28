@@ -1,0 +1,220 @@
+grab { fields_of, name_of, FieldInfo } from "std::types";
+grab { parse_or_panic, get, length_or_panic, as_string_or_panic, Value } from "std::json";
+grab { join, parse_float, slice, split, starts_with, trim } from "std::text";
+
+# How an error starts that `validate` gives. The problems follow as JSON.
+export const INVALID: string = "invalid: ";
+
+# What a field has to be. An `Option` that is `None` only fails `Required`.
+export enum Rule {
+    # Not `None`, not an empty list, and not a text of only spaces.
+    Required,
+    # At least so many characters in a text or items in a list, or at least this number.
+    Min(i64),
+    # The same for at most.
+    Max(i64),
+    Email,
+    # An address that starts with `http://` or `https://`.
+    Url,
+    OneOf(list<string>),
+    # The same value as another field, as for a password that is typed twice.
+    Same(string),
+    # A rule of your own. It gets the text, and gives what is wrong, such as `has to be a
+    # color`, or an empty text.
+    Check(fn(string) -> string)
+}
+
+# What is wrong with a field, as a sentence that starts with its name.
+export struct Problem {
+    field: string,
+    message: string
+}
+
+# Checks the fields of a struct: `form.validate({ "name": [Required, Max(100)] })`. If one
+# breaks a rule, the client gets a 422 that says which, and the handler ends.
+export function validate<T>(form: T, rules: map<string, list<Rule>>) -> null {
+    let found = form.problems(rules);
+    if (len(found) > 0) panic(INVALID + serialize(found));
+}
+
+# The same for handlers that answer themselves, as with a page: the first problem of each field,
+# in the order of the struct, or an empty list.
+export function problems<T>(form: T, rules: map<string, list<Rule>>) -> list<Problem> {
+    let fields = fields_of<T>();
+    for (name, wanted in rules) for (rule in wanted) check_rule(name_of<T>(), fields, name, rule);
+
+    let values = parse_or_panic(serialize(form));
+    let mut found: list<Problem> = [];
+    for (field in fields) {
+        if (!contains(rules, field.name)) skip;
+
+        let problem = first_problem(values, field, rules[field.name]);
+        if (problem != "") found = found.append(Problem {
+            field: field.name,
+            message: "{field.name} {problem}"
+        });
+    }
+
+    return found;
+}
+
+# --- Mistakes in the rules ---
+
+# A rule that can't work is an error for every request, so that the first test finds it.
+function check_rule(form: string, fields: list<FieldInfo>, name: string, rule: Rule) -> null {
+    let holds = kind_of(form, fields, name);
+    let is_text = holds == "string";
+    let fits = match rule {
+        Required => true
+        Min(least) => is_text || is_list(holds) || is_number(holds)
+        Max(most) => is_text || is_list(holds) || is_number(holds)
+        Same(other) => kind_of(form, fields, other) == holds
+        _ => is_text
+    };
+
+    if (!fits) panic("a rule for `{name}` in `{form}` doesn't work for the type `{holds}`");
+}
+
+# The type of a field, without the `Option` around it.
+function kind_of(form: string, fields: list<FieldInfo>, name: string) -> string {
+    let place = fields.find(fn(field: FieldInfo) -> bool => field.name == name);
+    if (place < 0) panic("there is a rule for `{name}`, but `{form}` has no such field");
+
+    let holds = fields[place].holds;
+
+    return starts_with(holds, "Option<") ? slice(holds, 7, len(holds) - 1) : holds;
+}
+
+function is_list(holds: string) -> bool {
+    return starts_with(holds, "list<");
+}
+
+function is_number(holds: string) -> bool {
+    return ["i32", "i64", "float", "Decimal"].contains(holds);
+}
+
+# --- The rules ---
+
+function first_problem(values: Value, field: FieldInfo, rules: list<Rule>) -> string {
+    # `serialize` leaves out a field that is `None`.
+    let value = match get(values, field.name) {
+        Pass(value) => value
+        Fail(error) => Value { raw: "null" }
+    };
+
+    for (rule in rules) {
+        let problem = value.raw == "null" ? problem_of_nothing(rule) : problem_of(values, field, value, rule);
+        if (problem != "") return problem;
+    }
+
+    return "";
+}
+
+function problem_of_nothing(rule: Rule) -> string {
+    return match rule {
+        Required => "is required"
+        _ => ""
+    };
+}
+
+function problem_of(values: Value, field: FieldInfo, value: Value, rule: Rule) -> string {
+    # A `Decimal` is a text in JSON, but has to be compared as a number.
+    let measured = contains(field.holds, "Decimal") ? Value { raw: as_string_or_panic(value) } : value;
+
+    return match rule {
+        Required => is_blank(value) ? "is required" : ""
+        Min(least) => size_of(measured) < float(least) ? too_small(measured, least) : ""
+        Max(most) => size_of(measured) > float(most) ? too_large(measured, most) : ""
+        Email => is_email(as_string_or_panic(value)) ? "" : "has to be an email address"
+        Url => is_url(as_string_or_panic(value)) ? "" : "has to be a web address"
+        OneOf(choices) => choices.contains(as_string_or_panic(value)) ? "" : "has to be one of: " + join(choices, ", ")
+        Same(other) => is_same(values, value, other) ? "" : "has to be the same as {other}"
+        Check(problem) => problem(as_string_or_panic(value))
+    };
+}
+
+function is_text(value: Value) -> bool {
+    return starts_with(value.raw, "\"");
+}
+
+function is_blank(value: Value) -> bool {
+    return is_text(value) ? trim(as_string_or_panic(value)) == "" : value.raw == "[]";
+}
+
+# The characters of a text, the items of a list, or the number itself.
+function size_of(value: Value) -> float {
+    if (is_text(value)) return float(characters_in(as_string_or_panic(value)));
+    if (starts_with(value.raw, "[")) return float(length_or_panic(value));
+
+    return match parse_float(value.raw) {
+        Some(number) => number
+        None => panic_about(value)
+    };
+}
+
+function panic_about(value: Value) -> float {
+    panic("{value.raw} is not a number");
+}
+
+function too_small(value: Value, least: i64) -> string {
+    let unit = unit_of(value, least);
+
+    return unit == "" ? "has to be at least {least}" : "needs at least {least} {unit}";
+}
+
+function too_large(value: Value, most: i64) -> string {
+    let unit = unit_of(value, most);
+
+    return unit == "" ? "can be at most {most}" : "can have at most {most} {unit}";
+}
+
+function unit_of(value: Value, count: i64) -> string {
+    let one = count == 1i64;
+    if (is_text(value)) return one ? "character" : "characters";
+    if (starts_with(value.raw, "[")) return one ? "item" : "items";
+
+    return "";
+}
+
+# `len` counts bytes, and `é` has two. Each byte after the first is between 128 and 191.
+function characters_in(text: string) -> i64 {
+    let data = bytes(text);
+    let mut count = 0i64;
+    for (i in range(0, len(data))) if (data[i] < 128 || data[i] > 191) count += 1i64;
+
+    return count;
+}
+
+# Whether it looks like one. Only a mail to the address could tell more.
+function is_email(text: string) -> bool {
+    let parts = split(text, "@");
+    if (len(parts) != 2 || parts[0] == "" || has_gaps(text)) return false;
+
+    let names = split(parts[1], ".");
+
+    return len(names) > 1 && !names.contains("");
+}
+
+function is_url(text: string) -> bool {
+    let start = starts_with(text, "https://") ? 8 : starts_with(text, "http://") ? 7 : 0;
+    if (start == 0 || has_gaps(text)) return false;
+
+    let host = split(slice(text, start, len(text)), "/")[0];
+
+    return host != "" && !starts_with(host, ":") && !starts_with(host, "?") && !starts_with(host, "#");
+}
+
+# Whether there is a space, a line break or another character that nobody sees.
+function has_gaps(text: string) -> bool {
+    let data = bytes(text);
+    for (i in range(0, len(data))) if (data[i] <= 32 || data[i] == 127) return true;
+
+    return false;
+}
+
+function is_same(values: Value, value: Value, other: string) -> bool {
+    return match get(values, other) {
+        Pass(found) => found.raw == value.raw
+        Fail(error) => false
+    };
+}

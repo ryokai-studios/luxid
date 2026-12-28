@@ -1,7 +1,8 @@
 grab { from_bytes, TextError } from "std::text";
 grab { Outcome } from "std::outcome";
 grab { write_stderr_line } from "std::io";
-grab { Response, fail } from "response";
+grab { Response, fail, fail_with } from "response";
+grab { INVALID, Problem } from "validation";
 grab { parse_url_query, parse_fields, position_in } from "url";
 grab { slice, starts_with, split, trim, lower } from "std::text";
 grab { Upload, Parts, parse_parts, attributes } from "uploads";
@@ -53,6 +54,11 @@ export function next(request: Request) -> Response {
         }
         if (starts_with(error.message, WRONG_KIND)) {
             return fail(415, slice(error.message, len(WRONG_KIND), len(error.message)));
+        }
+        if (starts_with(error.message, INVALID)) {
+            let problems: list<Problem> = deserialize(slice(error.message, len(INVALID), len(error.message)));
+
+            return fail_with(422, problems);
         }
         write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
     }
