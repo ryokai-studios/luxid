@@ -1,4 +1,4 @@
-grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rule } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, same, check as passes } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { http_date } from "luxid/date";
@@ -105,25 +105,27 @@ struct Order {
     site: string = "https://a.b/c?d"
 }
 
-const CODE: list<Rule> = [Required, Min(2), Max(4)];
+function code() -> FieldRules {
+    return required().min(2).max(4);
+}
 
-function order_rules() -> map<string, list<Rule>> {
+function Order::rules() -> Rules<Order> {
     return {
-        "code": CODE,
-        "email": [Email, Max(20)],
-        "again": [Same("password")],
-        "count": [Min(1), Max(9)],
-        "price": [Min(0)],
-        "tags": [Required, Max(2)],
-        "size": [OneOf(["S", "M"]), Check(fn(size: string) -> string => size == "M" ? "is sold out" : "")],
-        "site": [Url]
+        code: code(),
+        email: email().max(20),
+        again: same("password"),
+        count: min(1).max(9),
+        price: min(0),
+        tags: required().max(2),
+        size: one_of(["S", "M"]).check(fn(size: string) -> string => size == "M" ? "is sold out" : ""),
+        site: url()
     };
 }
 
 function ordered(body: string) -> string {
     let site = router().add(post("/", fn(request: Request) -> Response {
         let data: Order = request.read_json();
-        let validated = data.validate(order_rules());
+        let validated = data.validate(Order::rules());
 
         return text("fine " + validated.size);
     }));
@@ -165,11 +167,14 @@ function fields_are_validated() -> null {
 
     check("many at once", ordered("{{\"count\":0,\"code\":\"\"}}"), "422 {{\"error\":\"code is required\",\"errors\":{{\"code\":\"code is required\",\"count\":\"count has to be at least 1\"}}}}");
 
-    let found = Order { code: "", count: 0 }.problems(order_rules());
+    let chain = Order { code: "abc" }.problems({ code: max(9).required().email().url().one_of(["a"]).same("size").check(fn(code: string) -> string => "is wrong") });
+    check("every rule can follow others", chain[0].message, "code has to be an email address");
+
+    let found = Order { code: "", count: 0 }.problems(Order::rules());
     check("without an answer", "{len(found)} {found[0].field} {found[1].message}", "2 code count has to be at least 1");
 }
 
-function mistake(rules: map<string, list<Rule>>) -> string {
+function mistake(rules: Rules<Order>) -> string {
     try {
         Order {}.validate(rules);
     } catch (error) {
@@ -180,9 +185,8 @@ function mistake(rules: map<string, list<Rule>>) -> string {
 }
 
 function mistakes_in_rules_are_errors() -> null {
-    check("no such field", mistake({ "cod": [Required] }), "there is a rule for `cod`, but `Order` has no such field");
-    check("no such other field", mistake({ "code": [Same("cod")] }), "there is a rule for `cod`, but `Order` has no such field");
-    check("another type", mistake({ "count": [Email] }), "a rule for `count` in `Order` doesn't work for the type `i32`");
+    check("no such other field", mistake({ code: same("cod") }), "there is a rule for `cod`, but `Order` has no such field");
+    check("another type", mistake({ count: email() }), "a rule for `count` in `Order` doesn't work for the type `i32`");
 }
 
 # The cookie that an answer sets, as a browser sends it back.
