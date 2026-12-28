@@ -214,6 +214,7 @@ there and the client gets a 422 with the first problem of each field:
 | `email()` | looks like an email address |
 | `url()` | starts with `http://` or `https://` |
 | `one_of(["S", "M"])` | is one of these texts |
+| `matches(raw("^[A-Z]{3}-\d+$"))` | matches a [pattern](https://github.com/jhayonline/xenith/blob/main/docs/tutorial/20-standard-library.md#patterns); `^` and `$` stand for its start and end |
 | `same("password")` | is the same as another field |
 | `check(is_color)` | passes a function of yours |
 
