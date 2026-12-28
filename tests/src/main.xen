@@ -1,4 +1,4 @@
-grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, matches, same, check as passes } from "luxid";
+grab { router, controller, get, post, delete, under, Route, text, json, html, escape_html, empty, fail, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, matches, same, check as passes } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { http_date } from "luxid/date";
@@ -403,6 +403,38 @@ function files_are_served() -> null {
     }
 }
 
+struct Shop {
+    name: string
+}
+
+function shop_index(shop: Shop, request: Request) -> Response {
+    return text("{shop.name} {request.method}");
+}
+
+async function shop_item(shop: Shop, request: Request) -> Response {
+    return text(shop.name + " " + await look_up(request.param("id")));
+}
+
+function handlers_get_what_a_controller_has() -> null {
+    let on = controller(Shop { name: "kente" });
+    let closed = fn(request: Request) -> Response => fail(401, "closed");
+    let site = router().nest("/shop", [
+        on.get("/", shop_index),
+        on.post("/", shop_index),
+        on.put("/", shop_index),
+        on.patch("/", shop_index),
+        on.delete("/", shop_index).with(closed),
+        on.route("REPORT", "/", shop_index),
+        on.get("/:id", shop_item),
+        get("/plain", fn(request: Request) -> Response => text("plain"))
+    ]);
+
+    for (method in ["GET", "POST", "PUT", "PATCH", "REPORT"]) check(method, ask(site, method, "/shop"), "200 kente " + method);
+    check("with a middleware", ask(site, "DELETE", "/shop"), "401 {{\"error\":\"closed\"}}");
+    check("an async one", ask(site, "GET", "/shop/7"), "200 kente found 7");
+    check("next to one without", ask(site, "GET", "/shop/plain"), "200 plain");
+}
+
 async function look_up(name: string) -> string {
     sleep_millis(100i64);
     if (name == "") panic("no name");
@@ -724,6 +756,7 @@ function main() -> i32 {
     bodies_become_structs();
     middleware_is_a_handler();
     answers_are_made();
+    handlers_get_what_a_controller_has();
     async_handlers_are_handlers();
     forms_become_structs();
     fields_are_validated();
