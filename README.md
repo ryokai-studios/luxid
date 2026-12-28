@@ -81,8 +81,35 @@ export function routes() -> list<Route> {
 - `delete("/:id", remove).with(admin)` puts a middleware around one route.
 - On the site, `add(route)` adds one route and `nest(prefix, routes)` those of a controller.
 - A controller can have others below it: `[...] + under("/:id/comments", comments())`.
-- What handlers need, such as a database, is a parameter of `routes`; see
-  [`examples/notes`](examples/notes).
+
+### Handlers with a database
+
+What handlers need, such as a database, is a parameter of `routes`. `controller` gives it to each
+of them, before the request:
+
+```xenith
+grab { controller, json, Route, Request, Response } from "luxid";
+grab { Database } from "xorm";
+
+async function index(db: Database, request: Request) -> Response {
+    return json(await User::find().all(db));
+}
+
+export function routes(db: Database) -> list<Route> {
+    let on = controller(db);
+
+    return [
+        on.get("/", index),
+        on.post("/", create).with(slow)
+    ];
+}
+```
+
+- `on` has `get`, `post`, `put`, `patch`, `delete` and `route`, as above.
+- It can hold a value of any type. If handlers need several things, make a struct of them.
+- Handlers without a database still use `get("/", home)`, also in the same list.
+
+[`examples/notes`](examples/notes) is a whole one.
 
 ## Requests
 
