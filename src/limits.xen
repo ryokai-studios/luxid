@@ -1,0 +1,106 @@
+grab { split, slice, trim, join, starts_with } from "std::text";
+grab { monotonic_millis } from "std::time";
+grab { to_base64url } from "std::bytes";
+grab { sha256 } from "std::crypto";
+grab { Request, next, header } from "request";
+grab { Response, fail, with_header } from "response";
+grab { position_in } from "url";
+
+# How often someone may ask.
+export struct Limit {
+    # This many requests at once, and as many again over the next `seconds`.
+    requests: i32,
+    seconds: i64,
+    # How many proxies of yours are in front of the site, such as nginx. Each of them adds an
+    # address to the header `X-Forwarded-For`. With 0 that is ignored, since anyone can send it.
+    proxies: i32 = 0
+}
+
+# A middleware that answers 429 to an address that asks too often:
+# `post("/sign-in", sign_in).with(limit({ requests: 5, seconds: 60 }))`.
+export function limit(options: Limit) -> fn(Request) -> Response {
+    return limit_by(options, fn(request: Request) -> string => request.client_address(options.proxies));
+}
+
+# The same for each `who`, such as the email that someone wants to sign in with. Those for
+# whom it gives an empty text have no limit.
+export function limit_by(options: Limit, who: fn(Request) -> string) -> fn(Request) -> Response {
+    if (options.requests < 1 || options.seconds < 1) panic("a limit needs at least one request and one second");
+    if (options.proxies < 0) panic("a limit has proxies below zero");
+
+    # When each one may ask as if for the first time, in milliseconds. A request moves that on
+    # by its share of the time.
+    let free: map<string, i64> = {};
+    let next_cleanup = [1000];
+
+    return fn(request: Request) -> Response {
+        let name = who(request);
+        if (name == "") return request.next();
+
+        let wait = wait_for(options, free, next_cleanup, len(name) > 64 ? to_base64url(sha256(bytes(name))) : name);
+        if (wait == 0) return request.next();
+
+        return fail(429, "too many requests").with_header("Retry-After", "{(wait + 999) / 1000}");
+    };
+}
+
+# Counts a request, or tells how many milliseconds are left until there can be one.
+function wait_for(options: Limit, free: map<string, i64>, next_cleanup: list<i32>, name: string) -> i64 {
+    let now = monotonic_millis();
+    let whole = options.seconds * 1000;
+    let mut share = whole / i64(options.requests);
+    if (share < 1) share = 1i64;
+
+    let from = contains(free, name) && free[name] > now ? free[name] : now;
+    if (from + share - now > whole) return from + share - now - whole;
+
+    let mut times = free;
+    times[name] = from + share;
+
+    if (len(free) > next_cleanup[0]) {
+        for (known, time in free) if (time <= now) remove(times, known);
+
+        let mut cleanup = next_cleanup;
+        cleanup[0] = len(free) * 2 > 1000 ? len(free) * 2 : 1000;
+    }
+
+    return 0i64;
+}
+
+# Who asks, without the port. An IPv6 address is cut to its first half, because one customer
+# usually has all the others. `proxies` is how many of your own are in front of the site.
+export function client_address(request: Request, proxies: i32) -> string {
+    let mut address = request.peer;
+
+    if (proxies > 0) {
+        let passed = split(request.header("x-forwarded-for", ""), ",");
+        if (len(passed) >= proxies && trim(passed[len(passed) - proxies]) != "") address = trim(passed[len(passed) - proxies]) + ":0";
+    }
+
+    let parts = split(address, ":");
+    if (len(parts) < 2) return address;
+    # An IPv4 address, also one that is written as IPv6: `::ffff:1.2.3.4`.
+    for (part in parts) if (contains(part, ".")) return trim_brackets(part);
+
+    let mut whole = slice(address, 0, len(address) - len(parts[len(parts) - 1]) - 1);
+    whole = trim_brackets(whole);
+
+    return first_half(whole);
+}
+
+function trim_brackets(address: string) -> string {
+    let start = starts_with(address, "[") ? 1 : 0;
+    let end = position_in(address, "]");
+
+    return slice(address, start, end < 0 ? len(address) : end);
+}
+
+function first_half(address: string) -> string {
+    let gap = position_in(address, "::");
+    let known = split(gap < 0 ? address : slice(address, 0, gap), ":");
+    let mut groups: list<string> = [];
+
+    for (i in range(0, 4)) groups = append(groups, i < len(known) && known[i] != "" ? known[i] : "0");
+
+    return join(groups, ":") + "::/64";
+}
