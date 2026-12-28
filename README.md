@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.8 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs Xenith 0.8.9 or newer. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -211,15 +211,42 @@ function echo_back(request: Request) -> Response {
 
 - `receive_text()` waits for the next text, and gives `None` when the client is gone.
   `receive()` also takes bytes: it gives a `Message`, which is `Text` or `Binary`.
-- `send` and `send_bytes` don't wait for the client, and any task can use them. That makes a
-  chat: keep the sockets in a map and send to each, as in [`examples/live`](examples/live). A
-  client that leaves more than 8 MB waiting is given up.
+- `send` and `send_bytes` don't wait for the client, and any task can use them. A client that
+  leaves more than 8 MB waiting is given up.
 - The connection ends when the function returns, or with `close()`.
 - Pages of other sites can't connect, unless you name them: `{ origins:
   ["https://app.example.com"] }`. A message may have 1 MB, or `message_limit`.
 - Clients that are silent for `idle_ms` are asked whether they are still there.
-- With several `workers`, people in different processes don't see each other. Use one worker
-  for a chat.
+
+### Rooms
+
+A room sends to everyone in it, whichever worker they are connected to:
+
+```xenith
+function chat(room: Room, socket: Socket) -> null {
+    room.join(socket);
+
+    while (true) {
+        let message = match socket.receive_text() {
+            Some(text) => text
+            None => ""
+        };
+        if (!socket.is_open()) return;
+
+        room.send(message);
+    }
+}
+```
+
+- `room("chat")` makes one, after `listen`. The same name is the same room, in every worker.
+- For rooms that come and go, such as one for each document, make `let all = rooms();` once,
+  and then use `all.room_for(id)`.
+- Everyone gets the messages in the same order, also those who send them.
+- A socket leaves when it closes, or with `room.leave(socket)`.
+- A room doesn't keep messages, and reaches the workers on one computer. A message can have
+  almost 4 MB.
+
+[`examples/live`](examples/live) is a chat with two workers.
 
 ## Cookies
 
@@ -380,7 +407,9 @@ with `Retry-After`.
   because anyone can send that header.
 - `limit_by(options, fn(request: Request) -> string => ...)` counts by something else, such as
   the user. An empty text has no limit.
-- Each worker counts by itself, and starts again when the program does.
+- All workers count together, also after one of them has crashed. Counting starts again when the
+  program does, and each computer counts by itself.
+- Make limits where you make the routes, and not in a handler, so that each worker has the same.
 
 ### Compression
 
@@ -403,7 +432,7 @@ asking a second time ends the program at once.
 
 | Option | Default | |
 |---|---|---|
-| `workers` | 1 | processes that share the work, for more processor cores |
+| `workers` | 1 | processes that share the work, the limits and the rooms, for more processor cores |
 | `certificate`, `key` | none | PEM files, for HTTPS |
 | `body_limit` | 1048576 | the largest body, in bytes |
 | `idle_ms` | 30000 | how long a client may be silent |
