@@ -1,0 +1,228 @@
+grab { from_bytes, replace } from "std::text";
+grab { is_token } from "words";
+grab { join } from "std::bytes";
+grab { Stream, new_stream } from "stream";
+grab { Line } from "work";
+
+# What a handler answers. Make one with `text`, `json` or another function here.
+export struct Response {
+    status: i32,
+    headers: list<tuple<string, string>>,
+    body: bytes,
+    # What `with_session` and `without_session` ask of the middleware `sessions`.
+    session_changes: list<tuple<string, string>> = [],
+    session_ends: bool = false,
+    # What writes the body instead, if it comes in pieces, and how many bytes that will be, or
+    # -1. There is at most one.
+    streams: list<fn(Stream) -> null> = [],
+    stream_length: i64 = -1i64,
+    # What takes the connection over, as for a WebSocket. It gets what the client sent already.
+    upgrades: list<fn(Line, bytes) -> null> = []
+}
+
+function response_of(kind: string, body: string) -> Response {
+    return Response {
+        status: 200,
+        headers: [("Content-Type", kind)],
+        body: bytes(body)
+    };
+}
+
+export function text(body: string) -> Response {
+    return response_of("text/plain; charset=utf-8", body);
+}
+
+export function html(body: string) -> Response {
+    return response_of("text/html; charset=utf-8", body);
+}
+
+# A text that is safe between tags and in quotes: `<` becomes `&lt;`. Use it for every value in
+# HTML that a client could have written.
+export function escape_html(text: string) -> string {
+    return text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;");
+}
+
+# Any value as JSON: a struct, a list, a map.
+export function json<T>(value: T) -> Response {
+    return Response {
+        status: 200,
+        headers: [("Content-Type", "application/json")],
+        body: bytes(json_encode(value))
+    };
+}
+
+# An answer in pieces, each sent when it is written:
+# `stream("text/plain", fn(out: Stream) -> null { out.write("one"); })`. The work begins after
+# the middleware is done. An error in it cuts the answer off.
+export function stream(kind: string, work: fn(Stream) -> null) -> Response {
+    return sized_stream(kind, -1i64, work);
+}
+
+# The same if it is known how many bytes there will be, which lets browsers show progress.
+export function sized_stream(kind: string, length: i64, work: fn(Stream) -> null) -> Response {
+    let mut response = empty(200).with_header("Content-Type", kind);
+    response.streams = [work];
+    response.stream_length = length;
+
+    return response;
+}
+
+# Only a status, such as 204.
+export function empty(status: i32) -> Response {
+    return Response {
+        status: status,
+        headers: [],
+        body: bytes("")
+    };
+}
+
+# Sends the browser to another address, which it asks for with GET.
+export function redirect(address: string) -> Response {
+    return empty(303).with_header("Location", address);
+}
+
+struct Failure {
+    error: string
+}
+
+# An error as JSON: `{"error": "..."}`. Luxid answers its own errors with this too.
+export function fail(status: i32, message: string) -> Response {
+    return json(Failure { error: message }).with_status(status);
+}
+
+export function with_status(response: Response, status: i32) -> Response {
+    let mut changed = response;
+    changed.status = status;
+
+    return changed;
+}
+
+export function with_header(response: Response, name: string, value: string) -> Response {
+    # A line break would let whoever wrote the value add headers of their own.
+    let data = bytes(name + value);
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        if (byte < 32 && byte != 9 || byte == 127) panic("the header {name} has a character that isn't allowed");
+    }
+
+    let mut changed = response;
+    changed.headers = append(response.headers, (name, value));
+
+    return changed;
+}
+
+# When a browser sends a cookie with requests that come from other sites.
+export enum SameSite {
+    # Never.
+    Strict,
+    # Only when someone follows a link.
+    Lax,
+    # Always. The cookie has to be `secure`.
+    None
+}
+
+# How a browser keeps a cookie.
+export struct Cookie {
+    # In seconds. 0 is until the browser closes.
+    max_age: i64 = 0i64,
+    # The part of the site that gets it.
+    path: string = "/",
+    # Only sent over HTTPS.
+    secure: bool = true,
+    # Scripts on the page can't read it.
+    http_only: bool = true,
+    same_site: SameSite = SameSite::Lax
+}
+
+# Gives the browser a cookie, which it sends with later requests; see `cookie`.
+export function with_cookie(response: Response, name: string, value: string, options: Cookie) -> Response {
+    if (options.max_age < 0) panic("the cookie {name} has a max_age below zero");
+
+    let kept = options.max_age == 0 ? "" : "; Max-Age={options.max_age}";
+
+    return response.with_header("Set-Cookie", cookie_text(name, value, options) + kept);
+}
+
+# Makes the browser forget a cookie that it got with the path `/`.
+export function without_cookie(response: Response, name: string) -> Response {
+    return response.forget_cookie(name, {});
+}
+
+# The same for a cookie with these options.
+export function forget_cookie(response: Response, name: string, options: Cookie) -> Response {
+    return response.with_header("Set-Cookie", cookie_text(name, "", options) + "; Max-Age=0");
+}
+
+# Keeps a value in the session, for `session` in later requests. The site needs `sessions`.
+export function with_session(response: Response, name: string, value: string) -> Response {
+    let mut changed = response;
+    changed.session_changes = append(response.session_changes, (name, value));
+
+    return changed;
+}
+
+# Ends the session: everything that it has is gone.
+export function without_session(response: Response) -> Response {
+    let nothing: list<tuple<string, string>> = [];
+    let mut changed = response;
+    changed.session_changes = nothing;
+    changed.session_ends = true;
+
+    return changed;
+}
+
+function cookie_text(name: string, value: string, options: Cookie) -> string {
+    if (!is_token(name)) panic("the name of the cookie {name} has a character that isn't allowed");
+    if (!is_cookie_text(value)) panic("the value of the cookie {name} has a character that isn't allowed");
+    if (contains(options.path, ";")) panic("the path of the cookie {name} has a character that isn't allowed");
+
+    let same_site = match options.same_site {
+        SameSite::Strict => "Strict"
+        SameSite::Lax => "Lax"
+        SameSite::None => "None"
+    };
+    # Browsers ignore such a cookie.
+    if (same_site == "None" && !options.secure) panic("the cookie {name} has to be secure for SameSite::None");
+
+    let mut text = "{name}={value}; Path={options.path}; SameSite={same_site}";
+    if (options.secure) text += "; Secure";
+    if (options.http_only) text += "; HttpOnly";
+
+    return text;
+}
+
+# No spaces, quotes, commas, semicolons or backslashes, and nothing beyond ASCII.
+function is_cookie_text(text: string) -> bool {
+    let data = bytes(text);
+
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        if (byte < 33 || byte > 126 || byte == 34 || byte == 44 || byte == 59 || byte == 92) return false;
+    }
+
+    return true;
+}
+
+# The whole body. For an answer in pieces, this does the work, so it is only for tests.
+export function body_bytes(response: Response) -> bytes {
+    if (len(response.streams) == 0) return response.body;
+
+    let out = new_stream(-1i64, false, [false]);
+    let work = response.streams[0];
+    work(out);
+
+    return join(out.kept[0]);
+}
+
+# The body as text, for tests.
+export function body_text(response: Response) -> string {
+    return match from_bytes(response.body_bytes()) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}

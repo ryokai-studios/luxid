@@ -1,0 +1,7 @@
+[package]
+name = "luxid_tests"
+version = "0.1.0"
+edition = "2028"
+
+[dependencies]
+luxid = { path = ".." }

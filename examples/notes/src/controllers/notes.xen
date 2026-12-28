@@ -1,0 +1,88 @@
+grab { get, post, delete, json, empty, fail, Route, Request, Response } from "luxid";
+grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
+grab { parse_i64 } from "std::text";
+
+struct Note {
+    id: i64,
+    title: string
+}
+
+# What a client sends to make a note.
+struct NewNote {
+    title: string
+}
+
+# Every route of this controller. `main` decides where they are.
+export function routes(database: i64) -> list<Route> {
+    return [
+        get("/", fn(request: Request) -> Response => index(database)),
+        post("/", fn(request: Request) -> Response => create(database, request)),
+        get("/:id", fn(request: Request) -> Response => show(database, request)),
+        delete("/:id", fn(request: Request) -> Response => remove(database, request))
+    ];
+}
+
+function index(database: i64) -> Response {
+    let query = prepare(database, "select id, title from notes order by id");
+    let mut notes: list<Note> = [];
+
+    while (step(query)) {
+        notes = append(notes, Note {
+            id: column_i64(query, 0),
+            title: column_string(query, 1)
+        });
+    }
+    finalize(query);
+
+    return json(notes);
+}
+
+function create(database: i64, request: Request) -> Response {
+    let note = request.read_json<NewNote>();
+    if (note.title == "") return fail(422, "a note needs a title");
+
+    let query = prepare(database, "insert into notes (title) values (?) returning id");
+    bind_string(query, 1, note.title);
+    step(query);
+    let id = column_i64(query, 0);
+    finalize(query);
+
+    return json(Note {
+        id: id,
+        title: note.title
+    }).with_status(201);
+}
+
+function id_in(request: Request) -> i64 {
+    return match parse_i64(request.param("id")) {
+        Some(id) => id
+        None => 0i64
+    };
+}
+
+function show(database: i64, request: Request) -> Response {
+    let query = prepare(database, "select id, title from notes where id = ?");
+    bind_i64(query, 1, id_in(request));
+
+    if (!step(query)) {
+        finalize(query);
+        return fail(404, "there is no such note");
+    }
+
+    let note = Note {
+        id: column_i64(query, 0),
+        title: column_string(query, 1)
+    };
+    finalize(query);
+
+    return json(note);
+}
+
+function remove(database: i64, request: Request) -> Response {
+    let query = prepare(database, "delete from notes where id = ?");
+    bind_i64(query, 1, id_in(request));
+    step(query);
+    finalize(query);
+
+    return empty(204);
+}

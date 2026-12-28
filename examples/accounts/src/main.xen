@@ -1,0 +1,43 @@
+grab { router, get, listen, logger, sessions, files, html, redirect, escape_html, Request, Response } from "luxid";
+grab { routes as accounts } from "controllers/accounts";
+grab { page } from "pages";
+grab { get as variable } from "std::env";
+grab { open, execute } from "std::db";
+
+const TABLE: string = "create table if not exists accounts (id integer primary key, email text not null unique, name text not null, password text not null)";
+
+function home(request: Request) -> Response {
+    let name = request.session("name", "");
+    if (name == "") return page("Hello", "<p>You are not signed in. <a href=\"/account/sign-in\">Sign in</a> or <a href=\"/account/sign-up\">sign up</a>.</p>");
+
+    return page("Hello, " + escape_html(name), "<p><a href=\"/members\">Members</a></p><form method=\"post\" action=\"/account/sign-out\"><button>Sign out</button></form>");
+}
+
+function members(request: Request) -> Response {
+    return page("Members", "<p>Only people with an account see this.</p>");
+}
+
+# A middleware for pages that need an account.
+function signed_in(request: Request) -> Response {
+    if (request.session("user", "") == "") return redirect("/account/sign-in");
+
+    return request.next();
+}
+
+function main() -> i32 {
+    let secret = variable("SESSION_SECRET")[0];
+    let server = listen("127.0.0.1:8080", {});
+    let database = open("accounts.db");
+    execute(database, TABLE);
+
+    let site = router()
+        .add(get("/", home))
+        .add(get("/members", members).with(signed_in))
+        .nest("/account", accounts(database))
+        .nest("/assets", files("public", {}))
+        .layer(logger)
+        .layer(sessions(secret, {}));
+
+    server.serve(site);
+    return 0;
+}

@@ -1,0 +1,243 @@
+grab { from_bytes, TextError } from "std::text";
+grab { Outcome } from "std::outcome";
+grab { write_stderr_line } from "std::io";
+grab { Response, fail } from "response";
+grab { parse_url_query, parse_fields, position_in } from "url";
+grab { slice, starts_with, split, trim, lower } from "std::text";
+grab { Upload, Parts, parse_parts, attributes } from "uploads";
+
+# How an error starts that is about what the client sent.
+const BAD_BODY: string = "bad body: ";
+const WRONG_KIND: string = "wrong kind of body: ";
+
+# How a browser sends a form, without files and with them.
+const FORM: string = "application/x-www-form-urlencoded";
+const FORM_WITH_FILES: string = "multipart/form-data";
+
+# What a client asked for.
+export struct Request {
+    method: string,
+    path: string,
+    # The parts of the path that the route names, as `id` in `/users/:id`.
+    params: map<string, string>,
+    queries: map<string, string>,
+    # The query as it came, without the `?`.
+    raw_query: string,
+    # By name, in lower case.
+    headers: map<string, string>,
+    body: bytes,
+    # Who asked, as an address and a port.
+    peer: string,
+    # What middleware leaves for the handlers after it; see `with_value`.
+    values: map<string, string>,
+    # The middleware and the handler that answer this, and which of them is next.
+    chain: list<fn(Request) -> Response>,
+    position: i32,
+    # What `sessions` found in the cookie; see `session`.
+    has_session: bool = false,
+    session_values: map<string, string> = {}
+}
+
+# Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
+# so that every middleware before it sees that. One about what the client sent is a 422 or 415.
+export function next(request: Request) -> Response {
+    let handler = request.chain[request.position];
+    let mut inner = request;
+    inner.position += 1;
+
+    try {
+        return handler(inner);
+    } catch (error) {
+        if (starts_with(error.message, BAD_BODY)) {
+            return fail(422, slice(error.message, len(BAD_BODY), len(error.message)));
+        }
+        if (starts_with(error.message, WRONG_KIND)) {
+            return fail(415, slice(error.message, len(WRONG_KIND), len(error.message)));
+        }
+        write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
+    }
+
+    return fail(500, "Internal Server Error");
+}
+
+# A part of the path that the route names: `param("id")` in `/users/:id`.
+export function param(request: Request, name: string) -> string {
+    if (!contains(request.params, name)) panic("the route has no :{name}");
+
+    return request.params[name];
+}
+
+# A value after the `?` in the address, or `otherwise` if it isn't there.
+export function query(request: Request, name: string, otherwise: string) -> string {
+    return contains(request.queries, name) ? request.queries[name] : otherwise;
+}
+
+# A header, by its name in lower case, or `otherwise` if it isn't there.
+export function header(request: Request, name: string, otherwise: string) -> string {
+    return contains(request.headers, name) ? request.headers[name] : otherwise;
+}
+
+# A cookie that the browser sent, or `otherwise` if it didn't. Anyone can send any cookie, so
+# use `session` for what has to be true.
+export function cookie(request: Request, name: string, otherwise: string) -> string {
+    if (!contains(request.headers, "cookie")) return otherwise;
+
+    let start = name + "=";
+    for (part in split(request.headers["cookie"], ";")) {
+        let pair = trim(part);
+        if (starts_with(pair, start)) return slice(pair, len(start), len(pair));
+    }
+
+    return otherwise;
+}
+
+# What an earlier response kept in the session, or `otherwise` if there is nothing by this
+# name. Nobody but the site can change that.
+export function session(request: Request, name: string, otherwise: string) -> string {
+    if (!request.has_session) panic("the site has no sessions: add `.layer(sessions(secret, {{}}))`");
+
+    return contains(request.session_values, name) ? request.session_values[name] : otherwise;
+}
+
+# What a middleware before this one left under `name`.
+export function value(request: Request, name: string) -> string {
+    if (!contains(request.values, name)) panic("no middleware left a value named {name}");
+
+    return request.values[name];
+}
+
+# The same request with a value for the handlers after this one:
+# `request.with_value("user", id).next()`.
+export function with_value(request: Request, name: string, value: string) -> Request {
+    let mut values: map<string, string> = {};
+    for (known, kept in request.values) values[known] = kept;
+    values[name] = value;
+
+    let mut changed = request;
+    changed.values = values;
+
+    return changed;
+}
+
+export function read_text(request: Request) -> Outcome<string, TextError> {
+    return from_bytes(request.body);
+}
+
+# Makes a value of the wanted type from the JSON in the body: `read_json<User>()`. If that
+# doesn't fit, the client gets a 422 that says why, unless the handler catches the error.
+export function read_json<T>(request: Request) -> T {
+    let text = match from_bytes(request.body) {
+        Pass(text) => text
+        Fail(error) => bad_body("it isn't UTF-8 text")
+    };
+
+    try {
+        return json_decode<T>(text);
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+# Makes a struct from the form in the body: `read_form<SignUp>()`. Texts become the types of
+# its fields. What doesn't fit is a 422, as for `read_json`.
+export function read_form<T>(request: Request) -> T {
+    let kind = request.header("content-type", FORM);
+    let name = lower(trim(split(kind, ";")[0]));
+    if (name == FORM_WITH_FILES) return decode_fields<T>(request.parts().fields);
+    if (name != FORM) panic(WRONG_KIND + "expected " + FORM);
+
+    let text = match from_bytes(request.body) {
+        Pass(text) => text
+        Fail(error) => bad_body("it isn't UTF-8 text")
+    };
+
+    return fields_to<T>(text);
+}
+
+# The same for what is after the `?` in the address: `read_query<Search>()`.
+export function read_query<T>(request: Request) -> T {
+    return fields_to<T>(request.raw_query);
+}
+
+function fields_to<T>(text: string) -> T {
+    try {
+        return fields_decode<T>(parse_fields(text));
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+function decode_fields<T>(fields: map<string, list<string>>) -> T {
+    try {
+        return fields_decode<T>(fields);
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+function parts(request: Request) -> Parts {
+    let kind = request.header("content-type", "");
+    if (lower(trim(split(kind, ";")[0])) != FORM_WITH_FILES) panic(WRONG_KIND + "expected " + FORM_WITH_FILES);
+
+    let about = attributes(kind);
+
+    try {
+        return parse_parts(request.body, contains(about, "boundary") ? about["boundary"] : "");
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+# Every file that the form has in the field `name`. The form needs
+# `enctype="multipart/form-data"`.
+export function uploads(request: Request, name: string) -> list<Upload> {
+    let mut found: list<Upload> = [];
+    for (file in request.parts().files) if (file.field == name) found = append(found, file);
+
+    return found;
+}
+
+# The file in the field `name`. Without one, the client gets a 422.
+export function upload(request: Request, name: string) -> Upload {
+    let found = request.uploads(name);
+    if (len(found) == 0) panic(BAD_BODY + name + " is missing");
+
+    return found[0];
+}
+
+function bad_body(problem: string) -> string {
+    panic(BAD_BODY + problem);
+}
+
+# A request that no client sent, to try a router without a server:
+# `site.handle(test_request("GET", "/users/7", ""))`.
+export function test_request(method: string, address: string, body: string) -> Request {
+    let question = position_in(address, "?");
+    let raw_query = question < 0 ? "" : slice(address, question + 1, len(address));
+
+    return Request {
+        method: method,
+        path: question < 0 ? address : slice(address, 0, question),
+        params: {},
+        queries: parse_url_query(raw_query),
+        raw_query: raw_query,
+        headers: {},
+        body: bytes(body),
+        peer: "test",
+        values: {},
+        chain: [],
+        position: 0
+    };
+}
+
+# The same request with a header, for tests.
+export function with_header(request: Request, name: string, value: string) -> Request {
+    let mut headers: map<string, string> = {};
+    for (known, kept in request.headers) headers[known] = kept;
+    headers[lower(name)] = value;
+
+    let mut changed = request;
+    changed.headers = headers;
+
+    return changed;
+}

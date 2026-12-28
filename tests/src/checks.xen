@@ -1,0 +1,71 @@
+grab { Response } from "luxid";
+grab { connect, read, write, close, timeout } from "std::net";
+grab { from_bytes, starts_with, split, slice, join } from "std::text";
+grab { sleep_millis } from "std::time";
+
+export function check(name: string, found: string, expected: string) -> null {
+    if (found == expected) return;
+
+    panic("{name}\n  found:    {found}\n  expected: {expected}");
+}
+
+export function check_true(name: string, holds: bool) -> null {
+    if (!holds) panic("{name}");
+}
+
+export function show(response: Response) -> string {
+    let body = response.body_text();
+
+    return "{response.status} {body}";
+}
+
+# The last header with this name, or nothing.
+export function header_of(response: Response, name: string) -> string {
+    let mut found = "";
+    for (header in response.headers) if (header[0] == name) found = header[1];
+
+    return found;
+}
+
+# Everything that comes back for these bytes, until the server closes the connection.
+export function talk(address: string, sent: list<string>) -> string {
+    let connection = connect(address);
+    let mut answer = bytes("");
+
+    timeout(connection, 5000i64, 5000i64);
+    try {
+        for (part in sent) {
+            write(connection, bytes(part));
+            if (len(sent) > 1) sleep_millis(15i64);
+        }
+
+        while (true) {
+            let part = read(connection, 65536i64);
+            if (len(part) == 0) stop;
+            answer += part;
+        }
+    } catch (error) {
+        # The server may close while this side still writes.
+    }
+    close(connection);
+
+    return match from_bytes(answer) {
+        Pass(text) => text
+        Fail(error) => "not text"
+    };
+}
+
+# The date is another one every time.
+export function without_date(answer: string) -> string {
+    let mut lines: list<string> = [];
+    for (line in split(answer, "\r\n")) if (!starts_with(line, "Date: ")) lines = append(lines, line);
+
+    check_true("one date", len(split(answer, "\r\nDate: ")) == 2);
+    return join(lines, "\r\n");
+}
+
+export function status_of(answer: string) -> string {
+    let words = split(answer, " ");
+
+    return len(words) > 1 ? words[1] : "none";
+}

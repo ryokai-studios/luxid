@@ -1,0 +1,58 @@
+grab { slice, parse_i64 } from "std::text";
+grab { byte_array } from "std::random";
+
+# Whether this can be a method, or the name of a header or a cookie.
+export function is_token(text: string) -> bool {
+    let data = bytes(text);
+
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        let letter = byte >= 65 && byte <= 90 || byte >= 94 && byte <= 122;
+        let digit = byte >= 48 && byte <= 57;
+        let sign = byte == 33 || byte >= 35 && byte <= 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 124 || byte == 126;
+
+        if (!letter && !digit && !sign) return false;
+    }
+
+    return len(text) > 0;
+}
+
+const HEX: string = "0123456789abcdef";
+
+# A number that isn't below zero, in hexadecimal.
+export function hex_of(number: i32) -> string {
+    let mut left = number;
+    let mut digits = "";
+
+    while (left > 15) {
+        let digit = left - left / 16 * 16;
+        digits = slice(HEX, digit, digit + 1) + digits;
+        left /= 16;
+    }
+
+    return slice(HEX, left, left + 1) + digits;
+}
+
+# A name that nobody can guess, of 32 letters and digits.
+export function random_name() -> string {
+    let data = byte_array(16i64);
+    let mut name = "";
+    for (i in range(0, len(data))) name += hex_of(data[i] / 16) + hex_of(data[i] - data[i] / 16 * 16);
+
+    return name;
+}
+
+# Whether this is a whole number without a sign, that fits in an i64.
+export function is_number(text: string) -> bool {
+    let data = bytes(text);
+    for (i in range(0, len(data))) if (data[i] < 48 || data[i] > 57) return false;
+
+    return len(text) > 0 && len(text) <= 15;
+}
+
+export function number_of(text: string) -> i64 {
+    return match parse_i64(text) {
+        Some(number) => number
+        None => -1i64
+    };
+}

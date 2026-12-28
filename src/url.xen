@@ -1,0 +1,98 @@
+grab { from_bytes, split, index_of, slice } from "std::text";
+grab { from_list } from "std::bytes";
+
+# The value of a hexadecimal digit, or -1.
+export function hex_digit(byte: i32) -> i32 {
+    if (byte >= 48 && byte <= 57) return byte - 48;
+    if (byte >= 65 && byte <= 70) return byte - 55;
+    if (byte >= 97 && byte <= 102) return byte - 87;
+
+    return -1;
+}
+
+# `text` with every `%41` replaced by what it stands for, and in a query also `+` by a
+# space. Raises an error if it isn't written correctly.
+export function decode_url(text: string, in_query: bool) -> string {
+    if (!contains(text, "%") && !(in_query && contains(text, "+"))) return text;
+
+    let data = bytes(text);
+    let mut decoded: list<i32> = [];
+    let mut at = 0;
+
+    while (at < len(data)) {
+        let byte = data[at];
+
+        if (byte == 37) {
+            let high = at + 2 < len(data) ? hex_digit(data[at + 1]) : -1;
+            let low = at + 2 < len(data) ? hex_digit(data[at + 2]) : -1;
+
+            if (high < 0 || low < 0) panic("a % is not followed by two hexadecimal digits");
+
+            decoded = append(decoded, high * 16 + low);
+            at += 3;
+        } else {
+            decoded = append(decoded, in_query && byte == 43 ? 32 : byte);
+            at += 1;
+        }
+    }
+
+    return match from_bytes(from_list(decoded)) {
+        Pass(text) => text
+        Fail(error) => panic_text(error.message)
+    };
+}
+
+function panic_text(message: string) -> string {
+    panic(message);
+
+    return "";
+}
+
+# Where `part` first is in `text`, or -1.
+export function position_in(text: string, part: string) -> i32 {
+    return match index_of(text, part) {
+        Some(at) => at
+        None => -1
+    };
+}
+
+# The most fields that a form may have, so that nobody can keep the server busy with them.
+const MOST_FIELDS: i32 = 1000;
+
+# Every value in `a=1&b=2&b=3`, by name.
+export function parse_fields(text: string) -> map<string, list<string>> {
+    let mut fields: map<string, list<string>> = {};
+    let parts = split(text, "&");
+    if (len(parts) > MOST_FIELDS) panic("there are more than {MOST_FIELDS} fields");
+
+    for (part in parts) {
+        if (len(part) == 0) skip;
+
+        let equals = position_in(part, "=");
+        let name = decode_url(equals < 0 ? part : slice(part, 0, equals), true);
+        let value = equals < 0 ? "" : decode_url(slice(part, equals + 1, len(part)), true);
+
+        fields[name] = contains(fields, name) ? append(fields[name], value) : [value];
+    }
+
+    return fields;
+}
+
+# The values in `a=1&b=2`. The first of several with one name counts.
+export function parse_url_query(text: string) -> map<string, string> {
+    let mut values: map<string, string> = {};
+
+    if (len(text) == 0) return values;
+
+    for (part in split(text, "&")) {
+        if (len(part) == 0) skip;
+
+        let equals = position_in(part, "=");
+        let name = decode_url(equals < 0 ? part : slice(part, 0, equals), true);
+        let value = equals < 0 ? "" : decode_url(slice(part, equals + 1, len(part)), true);
+
+        if (!contains(values, name)) values[name] = value;
+    }
+
+    return values;
+}

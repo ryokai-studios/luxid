@@ -1,0 +1,328 @@
+grab { split, starts_with, ends_with, slice, join } from "std::text";
+grab { Request, next } from "request";
+grab { Response, fail, with_header } from "response";
+grab { decode_url } from "url";
+grab { write_stderr_line } from "std::io";
+
+export struct Route {
+    method: string,
+    pattern: string,
+    layers: list<fn(Request) -> Response>,
+    handler: fn(Request) -> Response
+}
+
+# A route for any method. In `pattern`, `:name` stands for any one part of a path, and
+# `*name` at the end for all that is left.
+export function route(method: string, pattern: string, handler: fn(Request) -> Response) -> Route {
+    if (!starts_with(pattern, "/")) panic("the route {pattern} has to start with /");
+
+    return Route {
+        method: method,
+        pattern: pattern,
+        layers: [],
+        handler: handler
+    };
+}
+
+export function get(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("GET", pattern, handler);
+}
+
+export function post(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("POST", pattern, handler);
+}
+
+export function put(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("PUT", pattern, handler);
+}
+
+export function patch(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("PATCH", pattern, handler);
+}
+
+export function delete(pattern: string, handler: fn(Request) -> Response) -> Route {
+    return route("DELETE", pattern, handler);
+}
+
+# Puts a middleware around one route, inside those that it has already.
+export function with(route: Route, middleware: fn(Request) -> Response) -> Route {
+    let mut changed = route;
+    changed.layers = append(route.layers, middleware);
+
+    return changed;
+}
+
+# Puts a middleware around each of these routes, outside those that they have already.
+export function all_with(routes: list<Route>, middleware: fn(Request) -> Response) -> list<Route> {
+    let mut changed: list<Route> = [];
+
+    for (route in routes) {
+        let mut wrapped = route;
+        wrapped.layers = [middleware] + route.layers;
+        changed = append(changed, wrapped);
+    }
+
+    return changed;
+}
+
+# The same routes below `prefix`.
+export function under(prefix: string, routes: list<Route>) -> list<Route> {
+    if (!starts_with(prefix, "/")) panic("the prefix {prefix} has to start with /");
+
+    let base = ends_with(prefix, "/") ? slice(prefix, 0, len(prefix) - 1) : prefix;
+    let mut moved: list<Route> = [];
+
+    for (route in routes) {
+        let mut below = route;
+        below.pattern = len(base) > 0 && route.pattern == "/" ? base : base + route.pattern;
+        moved = append(moved, below);
+    }
+
+    return moved;
+}
+
+# The routes of a site, and the middleware around all of them. Every function here gives a
+# new router and leaves the old one as it is.
+export struct Router {
+    routes: list<Route>,
+    layers: list<fn(Request) -> Response>
+}
+
+export function router() -> Router {
+    return Router {
+        routes: [],
+        layers: []
+    };
+}
+
+export function add(router: Router, route: Route) -> Router {
+    return Router {
+        routes: append(router.routes, route),
+        layers: router.layers
+    };
+}
+
+# Adds the routes of a controller below `prefix`.
+export function nest(router: Router, prefix: string, routes: list<Route>) -> Router {
+    return Router {
+        routes: router.routes + under(prefix, routes),
+        layers: router.layers
+    };
+}
+
+# Puts a middleware around the whole site, also around routes added later and answers to
+# requests that no route matches. The first one added is the first to see a request.
+export function layer(router: Router, middleware: fn(Request) -> Response) -> Router {
+    return Router {
+        routes: router.routes,
+        layers: append(router.layers, middleware)
+    };
+}
+
+struct Entry {
+    method: string,
+    parts: list<string>,
+    # Lower for a route that says more exactly what it matches.
+    rank: i64,
+    chain: list<fn(Request) -> Response>
+}
+
+# A router made ready to answer quickly.
+export struct Site {
+    # In the order to try them.
+    entries: list<Entry>,
+    # Those without `:name` and `*name`, by method and path.
+    fixed: map<string, list<fn(Request) -> Response>>,
+    layers: list<fn(Request) -> Response>
+}
+
+const MOST_PARTS: i32 = 30;
+
+function parts_of(path: string) -> list<string> {
+    return split(slice(path, 1, len(path)), "/");
+}
+
+function rank_of(parts: list<string>) -> i64 {
+    let mut rank: i64 = 0;
+
+    for (i in range(0, MOST_PARTS)) {
+        rank *= 3;
+        if (i < len(parts) && starts_with(parts[i], ":")) rank += 1;
+        if (i < len(parts) && starts_with(parts[i], "*")) rank += 2;
+    }
+
+    return rank;
+}
+
+# The pattern without the names in it, which don't matter for what it matches.
+function shape_of(parts: list<string>) -> string {
+    let mut shape: list<string> = [];
+
+    for (part in parts) {
+        shape = append(shape, starts_with(part, ":") ? ":" : starts_with(part, "*") ? "*" : part);
+    }
+
+    return join(shape, "/");
+}
+
+function check_pattern(pattern: string, parts: list<string>) -> null {
+    if (len(parts) > MOST_PARTS) panic("the route {pattern} has more than {MOST_PARTS} parts");
+
+    for (i in range(0, len(parts))) {
+        if (parts[i] == ":" || parts[i] == "*") panic("a part of the route {pattern} has no name");
+        if (starts_with(parts[i], "*") && i < len(parts) - 1) panic("in the route {pattern}, * is not at the end");
+    }
+}
+
+# Where a route with this rank belongs, after those that are more exact.
+function place_for(entries: list<Entry>, rank: i64) -> i32 {
+    let mut low = 0;
+    let mut high = len(entries);
+
+    while (low < high) {
+        let middle = (low + high) / 2;
+
+        if (entries[middle].rank <= rank) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+
+    return low;
+}
+
+export function prepare_site(router: Router) -> Site {
+    let mut entries: list<Entry> = [];
+    let mut fixed: map<string, list<fn(Request) -> Response>> = {};
+    let mut known: map<string, bool> = {};
+
+    for (route in router.routes) {
+        let parts = parts_of(route.pattern);
+        check_pattern(route.pattern, parts);
+
+        let shape = route.method + " /" + shape_of(parts);
+        if (contains(known, shape)) panic("the route {route.method} {route.pattern} is there twice");
+        known[shape] = true;
+
+        let chain = append(router.layers + route.layers, route.handler);
+        let rank = rank_of(parts);
+        let entry = Entry {
+            method: route.method,
+            parts: parts,
+            rank: rank,
+            chain: chain
+        };
+
+        let place = place_for(entries, rank);
+        entries = append(entries, entry);
+        for (let mut i = len(entries) - 1; i > place; i -= 1) entries[i] = entries[i - 1];
+        entries[place] = entry;
+
+        if (rank == 0) fixed[shape] = chain;
+    }
+
+    return Site {
+        entries: entries,
+        fixed: fixed,
+        layers: router.layers
+    };
+}
+
+function matches(pattern: list<string>, parts: list<string>) -> bool {
+    for (i in range(0, len(pattern))) {
+        if (starts_with(pattern[i], "*")) return i < len(parts);
+        if (i >= len(parts)) return false;
+        if (starts_with(pattern[i], ":")) {
+            if (len(parts[i]) == 0) return false;
+        } else if (pattern[i] != parts[i]) {
+            return false;
+        }
+    }
+
+    return len(pattern) == len(parts);
+}
+
+function params_of(pattern: list<string>, parts: list<string>) -> map<string, string> {
+    let mut params: map<string, string> = {};
+
+    for (i in range(0, len(pattern))) {
+        let name = slice(pattern[i], min_of(1, len(pattern[i])), len(pattern[i]));
+
+        if (starts_with(pattern[i], ":")) params[name] = parts[i];
+        if (starts_with(pattern[i], "*")) {
+            let mut rest: list<string> = [];
+            for (at in range(i, len(parts))) rest = append(rest, parts[at]);
+            params[name] = join(rest, "/");
+        }
+    }
+
+    return params;
+}
+
+function min_of(a: i32, b: i32) -> i32 {
+    return a < b ? a : b;
+}
+
+function run_chain(request: Request, chain: list<fn(Request) -> Response>, params: map<string, string>) -> Response {
+    let mut ready = request;
+    ready.chain = chain;
+    ready.position = 0;
+    ready.params = params;
+
+    let response = ready.next();
+    if (!response.session_ends && len(response.session_changes) == 0) return response;
+
+    # Nobody would keep it, and the site would seem to forget everyone who signs in.
+    write_stderr_line("{request.method} {request.path}: the site has no sessions: add `.layer(sessions(secret, {{}}))`");
+
+    return fail(500, "Internal Server Error");
+}
+
+# An answer of Luxid itself, which the middleware sees as well.
+function refuse(site: Site, request: Request, response: Response) -> Response {
+    let no_params: map<string, string> = {};
+
+    return run_chain(request, append(site.layers, fn(request: Request) -> Response => response), no_params);
+}
+
+function decoded_parts(path: string) -> list<string> {
+    let mut parts: list<string> = [];
+    for (part in parts_of(path)) parts = append(parts, decode_url(part, false));
+
+    return parts;
+}
+
+export function answer_with(site: Site, request: Request) -> Response {
+    let no_params: map<string, string> = {};
+    let direct = request.method + " " + request.path;
+    if (contains(site.fixed, direct)) return run_chain(request, site.fixed[direct], no_params);
+
+    let mut parts: list<string> = [];
+    try {
+        parts = decoded_parts(request.path);
+    } catch (error) {
+        return refuse(site, request, fail(400, "Bad Request"));
+    }
+
+    let mut allowed: list<string> = [];
+
+    # A route for HEAD comes first, and otherwise the one for GET answers.
+    for (method in request.method == "HEAD" ? ["HEAD", "GET"] : [request.method]) {
+        for (entry in site.entries) {
+            if (matches(entry.parts, parts)) {
+                if (entry.method == method) return run_chain(request, entry.chain, params_of(entry.parts, parts));
+                if (!contains(allowed, entry.method)) allowed = append(allowed, entry.method);
+            }
+        }
+    }
+
+    if (len(allowed) == 0) return refuse(site, request, fail(404, "Not Found"));
+
+    return refuse(site, request, fail(405, "Method Not Allowed").with_header("Allow", join(allowed, ", ")));
+}
+
+# Answers one request, for tests.
+export function handle(router: Router, request: Request) -> Response {
+    return answer_with(prepare_site(router), request);
+}

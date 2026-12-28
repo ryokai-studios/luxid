@@ -1,0 +1,59 @@
+grab { router, get, post, listen, files, file, compress, limit, text, redirect, stream, websocket, room, Request, Response, Stream, Socket, Room } from "luxid";
+grab { create_dir, is_dir } from "std::fs";
+grab { sleep_millis, unix_seconds } from "std::time";
+grab { integer } from "std::random";
+
+# A chat, photos and a clock: open http://127.0.0.1:3000 in two windows.
+
+function chat(room: Room, socket: Socket) -> null {
+    let number = integer(1000i64, 9999i64);
+    let name = "guest {number}";
+    room.join(socket);
+    room.send(name + " came");
+
+    while (true) {
+        let message = match socket.receive_text() {
+            Some(text) => text
+            None => ""
+        };
+        if (!socket.is_open()) stop;
+
+        room.send(name + ": " + message);
+    }
+
+    room.send(name + " left");
+}
+
+function clock(request: Request) -> Response {
+    return stream("text/event-stream", fn(out: Stream) -> null {
+        while (out.is_open()) {
+            out.write("data: {unix_seconds()}\n\n");
+            sleep_millis(1000i64);
+        }
+    });
+}
+
+function add_photo(request: Request) -> Response {
+    let photo = request.upload("photo");
+    let name = photo.save_in("photos");
+
+    return redirect("/photos/" + name);
+}
+
+function main() -> i32 {
+    # Photos may have 10 MB. The two workers share the chat and the limit.
+    let server = listen("127.0.0.1:3000", { workers: 2, body_limit: 10485760 });
+    let everyone = room("chat");
+    if (!is_dir("photos")) create_dir("photos");
+
+    let site = router()
+        .add(get("/", fn(request: Request) -> Response => file("public/index.html")))
+        .add(get("/clock", clock))
+        .add(get("/chat", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(everyone, socket))))
+        .add(post("/photos", add_photo).with(limit({ requests: 10, seconds: 60 })))
+        .nest("/photos", files("photos", {}))
+        .layer(compress);
+
+    server.serve(site);
+    return 0;
+}

@@ -1,0 +1,460 @@
+grab { split, trim, lower, slice, starts_with, from_bytes } from "std::text";
+grab { slice as cut, index_of_from, join as join_bytes } from "std::bytes";
+grab { read, write } from "std::net";
+grab { monotonic_millis, unix_seconds } from "std::time";
+grab { Request } from "request";
+grab { Response, fail } from "response";
+grab { position_in, parse_url_query, hex_digit } from "url";
+grab { is_token, is_number, number_of } from "words";
+grab { http_date } from "date";
+grab { Line, begin } from "work";
+grab { new_stream, write_bytes } from "stream";
+grab { write_stderr_line } from "std::io";
+
+const HEAD_LIMIT: i32 = 16384;
+const LINE_LIMIT: i32 = 1024;
+
+# What came next on a connection.
+export struct Arrival {
+    # The client closed the connection, and there is no request.
+    closed: bool,
+    # If this isn't 0, the request is wrong, and this status says how.
+    refused: i32,
+    request: Request,
+    # Whether the client wants to send more requests on this connection.
+    keep: bool,
+    # Whether it knows HTTP/1.1, and so an answer in chunks.
+    modern: bool,
+    # Bytes that came after this request, and belong to the next one.
+    left: bytes
+}
+
+function no_request() -> Request {
+    return Request {
+        method: "",
+        path: "",
+        params: {},
+        queries: {},
+        raw_query: "",
+        headers: {},
+        body: bytes(""),
+        peer: "",
+        values: {},
+        chain: [],
+        position: 0
+    };
+}
+
+function refused(status: i32) -> Arrival {
+    return Arrival {
+        closed: false,
+        refused: status,
+        request: no_request(),
+        keep: false,
+        modern: false,
+        left: bytes("")
+    };
+}
+
+function gone() -> Arrival {
+    return Arrival {
+        closed: true,
+        refused: 0,
+        request: no_request(),
+        keep: false,
+        modern: false,
+        left: bytes("")
+    };
+}
+
+function position(data: bytes, part: bytes, start: i32) -> i32 {
+    return match index_of_from(data, part, start) {
+        Some(at) => at
+        None => -1
+    };
+}
+
+# More bytes of a request that has begun. The client can't take forever.
+function read_more(connection: i64, deadline: i64) -> bytes {
+    if (monotonic_millis() > deadline) panic("the request took too long");
+
+    let part = read(connection, 65536i64);
+    if (len(part) == 0) panic("the client left in the middle of a request");
+
+    return part;
+}
+
+# Lines end with "\r\n" and nothing else, and no other control characters are allowed.
+# Servers that disagree about where a line ends can be tricked.
+function is_clean(data: bytes, end: i32) -> bool {
+    for (i in range(0, end)) {
+        let byte = data[i];
+
+        if (byte < 32 && byte != 9) {
+            let is_break = byte == 13 && data[i + 1] == 10 || byte == 10 && i > 0 && data[i - 1] == 13;
+            if (!is_break) return false;
+        }
+        if (byte == 127) return false;
+    }
+
+    return true;
+}
+
+function text_of(data: bytes) -> string {
+    return match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}
+
+# The headers by name. One that is wrong gives a map with an empty name.
+function headers_of(lines: list<string>) -> map<string, string> {
+    let mut headers: map<string, string> = {};
+
+    for (i in range(1, len(lines))) {
+        let line = lines[i];
+        let colon = position_in(line, ":");
+        let name = colon < 0 ? "" : lower(slice(line, 0, colon));
+        let once = name == "host" || name == "content-length" || name == "transfer-encoding";
+
+        if (!is_token(name) || once && contains(headers, name)) return { "": "" };
+
+        let value = trim(slice(line, colon + 1, len(line)));
+        if (contains(headers, name)) {
+            headers[name] = headers[name] + (name == "cookie" ? "; " : ", ") + value;
+        } else {
+            headers[name] = value;
+        }
+    }
+
+    return headers;
+}
+
+struct Body {
+    refused: i32,
+    data: bytes,
+    left: bytes
+}
+
+function wrong_body(status: i32) -> Body {
+    return Body {
+        refused: status,
+        data: bytes(""),
+        left: bytes("")
+    };
+}
+
+# The size at the start of a chunk, or -1.
+function chunk_size(line: string) -> i32 {
+    let end = position_in(line, ";");
+    let digits = bytes(trim(end < 0 ? line : slice(line, 0, end)));
+    let mut size = 0;
+
+    if (len(digits) == 0 || len(digits) > 7) return -1;
+    for (i in range(0, len(digits))) {
+        let digit = hex_digit(digits[i]);
+        if (digit < 0) return -1;
+        size = size * 16 + digit;
+    }
+
+    return size;
+}
+
+# A body in chunks, each with its size before it.
+function read_chunks(connection: i64, start: bytes, limit: i32, deadline: i64) -> Body {
+    let mut buffer = start;
+    let mut at = 0;
+    let mut parts: list<bytes> = [];
+    let mut length = 0;
+    let mut in_trailers = false;
+    let mut trailers = 0;
+
+    while (true) {
+        let mut end = position(buffer, bytes("\r\n"), at);
+        while (end < 0) {
+            if (len(buffer) - at > LINE_LIMIT) return wrong_body(400);
+            buffer = cut(buffer, at, len(buffer)) + read_more(connection, deadline);
+            at = 0;
+            end = position(buffer, bytes("\r\n"), 0);
+        }
+
+        let line = text_of(cut(buffer, at, end));
+        let empty_line = end == at;
+        at = end + 2;
+
+        if (in_trailers) {
+            if (empty_line) {
+                return Body {
+                    refused: 0,
+                    data: join_bytes(parts),
+                    left: cut(buffer, at, len(buffer))
+                };
+            }
+
+            trailers += 1;
+            if (trailers > 50) return wrong_body(400);
+            skip;
+        }
+
+        let size = chunk_size(line);
+        if (size < 0) return wrong_body(400);
+        if (size == 0) {
+            in_trailers = true;
+            skip;
+        }
+        if (length + size > limit) return wrong_body(413);
+
+        length += size;
+        let mut missing = size;
+        while (missing > 0) {
+            if (at == len(buffer)) {
+                buffer = read_more(connection, deadline);
+                at = 0;
+            }
+
+            let here = len(buffer) - at < missing ? len(buffer) - at : missing;
+            parts = append(parts, cut(buffer, at, at + here));
+            at += here;
+            missing -= here;
+        }
+
+        while (len(buffer) - at < 2) {
+            buffer = cut(buffer, at, len(buffer)) + read_more(connection, deadline);
+            at = 0;
+        }
+        if (buffer[at] != 13 || buffer[at + 1] != 10) return wrong_body(400);
+        at += 2;
+    }
+
+    return wrong_body(400);
+}
+
+function read_sized(connection: i64, start: bytes, size: i32, deadline: i64) -> Body {
+    let mut parts = [start];
+    let mut length = len(start);
+
+    while (length < size) {
+        let part = read_more(connection, deadline);
+        parts = append(parts, part);
+        length += len(part);
+    }
+
+    # Joined once at the end, since adding each part would copy those before it again.
+    let buffer = len(parts) == 1 ? start : join_bytes(parts);
+
+    return Body {
+        refused: 0,
+        data: cut(buffer, 0, size),
+        left: cut(buffer, size, len(buffer))
+    };
+}
+
+# Reads the next request. `start` is what came with the one before.
+export function read_request(line: Line, start: bytes, body_limit: i32, request_ms: i64) -> Arrival {
+    let connection = line.connection;
+    let mut buffer = start;
+
+    if (len(buffer) == 0) {
+        buffer = read(connection, 16384i64);
+        if (len(buffer) == 0) return gone();
+    }
+    line.begin();
+
+    let deadline = monotonic_millis() + request_ms;
+    let mut end = position(buffer, bytes("\r\n\r\n"), 0);
+
+    while (end < 0) {
+        if (len(buffer) > HEAD_LIMIT) return refused(431);
+
+        let searched = len(buffer) > 3 ? len(buffer) - 3 : 0;
+        buffer += read_more(connection, deadline);
+        end = position(buffer, bytes("\r\n\r\n"), searched);
+    }
+
+    if (end > HEAD_LIMIT) return refused(431);
+    if (!is_clean(buffer, end)) return refused(400);
+
+    let lines = split(text_of(cut(buffer, 0, end)), "\r\n");
+    let words = split(lines[0], " ");
+    if (len(words) != 3 || !is_token(words[0])) return refused(400);
+    if (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") return refused(starts_with(words[2], "HTTP/") ? 505 : 400);
+
+    let modern = words[2] == "HTTP/1.1";
+    let headers = headers_of(lines);
+    if (contains(headers, "") || modern && !contains(headers, "host")) return refused(400);
+
+    # A proxy may ask for a whole address.
+    let mut target = words[1];
+    if (starts_with(target, "http://") || starts_with(target, "https://")) {
+        let from = position_in(target, "://") + 3;
+        let after = slice(target, from, len(target));
+        let slash = position_in(after, "/");
+        target = slash < 0 ? "/" : slice(after, slash, len(after));
+    }
+    if (!starts_with(target, "/")) return refused(400);
+
+    let question = position_in(target, "?");
+    let path = question < 0 ? target : slice(target, 0, question);
+    let raw_query = question < 0 ? "" : slice(target, question + 1, len(target));
+    let mut queries: map<string, string> = {};
+    try {
+        queries = parse_url_query(raw_query);
+    } catch (error) {
+        return refused(400);
+    }
+
+    let mut body = Body {
+        refused: 0,
+        data: bytes(""),
+        left: cut(buffer, end + 4, len(buffer))
+    };
+    let chunked = contains(headers, "transfer-encoding");
+    let sized = contains(headers, "content-length");
+
+    if (chunked && (sized || !modern)) return refused(400);
+    if (chunked && lower(headers["transfer-encoding"]) != "chunked") return refused(501);
+    if (sized && !is_number(headers["content-length"])) return refused(400);
+    if (sized && number_of(headers["content-length"]) > i64(body_limit)) return refused(413);
+
+    let waits = contains(headers, "expect") && lower(headers["expect"]) == "100-continue";
+    if (waits && (chunked || sized) && len(body.left) == 0) write(connection, bytes("HTTP/1.1 100 Continue\r\n\r\n"));
+
+    if (chunked) body = read_chunks(connection, body.left, body_limit, deadline);
+    if (sized) body = read_sized(connection, body.left, i32(number_of(headers["content-length"])), deadline);
+    if (body.refused != 0) return refused(body.refused);
+
+    let wish = contains(headers, "connection") ? lower(headers["connection"]) : "";
+
+    return Arrival {
+        closed: false,
+        refused: 0,
+        request: Request {
+            method: words[0],
+            path: path,
+            params: {},
+            queries: queries,
+            raw_query: raw_query,
+            headers: headers,
+            body: body.data,
+            peer: line.peer,
+            values: {},
+            chain: [],
+            position: 0
+        },
+        keep: modern ? !contains(wish, "close") : contains(wish, "keep-alive"),
+        modern: modern,
+        left: body.left
+    };
+}
+
+const REASONS: map<string, string> = {
+    "101": "Switching Protocols",
+    "200": "OK",
+    "201": "Created",
+    "202": "Accepted",
+    "204": "No Content",
+    "206": "Partial Content",
+    "301": "Moved Permanently",
+    "302": "Found",
+    "303": "See Other",
+    "304": "Not Modified",
+    "307": "Temporary Redirect",
+    "308": "Permanent Redirect",
+    "400": "Bad Request",
+    "401": "Unauthorized",
+    "403": "Forbidden",
+    "404": "Not Found",
+    "405": "Method Not Allowed",
+    "409": "Conflict",
+    "410": "Gone",
+    "413": "Content Too Large",
+    "415": "Unsupported Media Type",
+    "416": "Range Not Satisfiable",
+    "422": "Unprocessable Content",
+    "426": "Upgrade Required",
+    "429": "Too Many Requests",
+    "431": "Request Header Fields Too Large",
+    "500": "Internal Server Error",
+    "501": "Not Implemented",
+    "502": "Bad Gateway",
+    "503": "Service Unavailable",
+    "504": "Gateway Timeout",
+    "505": "HTTP Version Not Supported"
+};
+
+export function reason_of(status: i32) -> string {
+    if (status == 200) return "OK";
+
+    let known = "{status}";
+    return contains(REASONS, known) ? REASONS[known] : "Status";
+}
+
+# The start of an answer, up to `Connection`.
+function head_of(response: Response) -> string {
+    let mut head = "HTTP/1.1 {response.status} {reason_of(response.status)}\r\n";
+
+    for (header in response.headers) head += header[0] + ": " + header[1] + "\r\n";
+
+    return head + "Date: " + http_date(unix_seconds()) + "\r\n";
+}
+
+# Sends an answer, and tells whether the connection can be used again. `modern` is whether the
+# client knows HTTP/1.1.
+export function write_response(line: Line, response: Response, without_body: bool, modern: bool, keep: bool) -> bool {
+    if (len(response.streams) > 0) return write_stream(line, response, without_body, modern, keep);
+
+    let connection = line.connection;
+    let bodiless = response.status == 204 || response.status == 304;
+    let mut head = head_of(response);
+
+    if (!bodiless) head += "Content-Length: {len(response.body)}\r\n";
+    head += keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+
+    if (bodiless || without_body) {
+        write(connection, bytes(head));
+    } else {
+        write(connection, bytes(head) + response.body);
+    }
+
+    return keep;
+}
+
+# An answer in pieces. If nothing else tells an old client where it ends, the end of the
+# connection does.
+function write_stream(line: Line, response: Response, without_body: bool, modern: bool, keep: bool) -> bool {
+    let connection = line.connection;
+    let sized = response.stream_length >= 0;
+    let chunked = !sized && modern;
+    let stays = keep && (sized || chunked);
+    let mut head = head_of(response);
+
+    if (sized) head += "Content-Length: {response.stream_length}\r\n";
+    if (chunked) head += "Transfer-Encoding: chunked\r\n";
+    head += stays ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+    write(connection, bytes(head));
+    if (without_body) return stays;
+
+    let out = new_stream(connection, chunked, line.work.stopping);
+    let work = response.streams[0];
+
+    # Without its end, the client sees that the answer is not whole.
+    try {
+        work(out);
+    } catch (error) {
+        if (!out.gone[0]) write_stderr_line("an answer in pieces: {error.message} ({error.file}:{error.line})");
+        return false;
+    }
+    if (sized && out.written[0] != response.stream_length) {
+        write_stderr_line("an answer has {out.written[0]} bytes instead of {response.stream_length}");
+        return false;
+    }
+
+    if (chunked) write(connection, bytes("0\r\n\r\n"));
+
+    return stays;
+}
+
+# Sends the start of an answer after which the connection belongs to another protocol.
+export function write_upgrade(connection: i64, response: Response) -> null {
+    write(connection, bytes(head_of(response) + "Connection: Upgrade\r\n\r\n"));
+}
