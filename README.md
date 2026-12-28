@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs [Xenith](https://github.com/jhayonline/xenith) 0.8.10 or newer. Get a copy of it:
+Luxid needs [Xenith](https://github.com/jhayonline/xenith) 0.8.13 or newer. Get a copy of it:
 
 ```sh
 git clone https://github.com/ryokai-studios/luxid.git ~/luxid
@@ -170,11 +170,11 @@ function add_photo(request: Request) -> Response {
 
 ## Validation
 
-`validate` checks what a client sent, in JSON, a form or a query. It takes a list of rules for
-each field:
+`validate` checks what a client sent, in JSON, a form or a query. Write the rules next to the
+name of each field:
 
 ```xenith
-grab { json, validate, Request, Response } from "luxid";
+grab { json, validate, required, email, min, Request, Response } from "luxid";
 
 struct NewAccount {
     name: string,
@@ -185,17 +185,17 @@ struct NewAccount {
 function register(request: Request) -> Response {
     let data: NewAccount = request.read_json();
     let validated = data.validate({
-        "name": [Required, Max(100)],
-        "email": [Email, Max(200)],
-        "password": [Min(10), Max(200)]
+        name: required().max(100),
+        email: email().max(200),
+        password: min(10).max(200)
     });
 
     return json("Welcome, " + validated.name).with_status(201);
 }
 ```
 
-`validate` gives the same data back, now checked. If a field breaks a rule, the handler ends there and the client gets a 422 with the first
-problem of each field:
+`validate` gives the same data back, now checked. If a field breaks a rule, the handler ends
+there and the client gets a 422 with the first problem of each field:
 
 ```json
 {
@@ -209,17 +209,18 @@ problem of each field:
 
 | Rule | The field |
 |---|---|
-| `Required` | isn't `None`, an empty list, or a text of only spaces |
-| `Min(10)`, `Max(100)` | has so many characters or items; for a number, the number itself |
-| `Email` | looks like an email address |
-| `Url` | starts with `http://` or `https://` |
-| `OneOf(["S", "M"])` | is one of these texts |
-| `Same("password")` | is the same as another field |
-| `Check(is_color)` | passes a function of yours |
+| `required()` | isn't `None`, an empty list, or a text of only spaces |
+| `min(10)`, `max(100)` | has so many characters or items; for a number, the number itself |
+| `email()` | looks like an email address |
+| `url()` | starts with `http://` or `https://` |
+| `one_of(["S", "M"])` | is one of these texts |
+| `same("password")` | is the same as another field |
+| `check(is_color)` | passes a function of yours |
 
-- The compiler finds a misspelled rule. A rule for a field that isn't there, or for the wrong
-  type, is an error on every request, so your first test finds it.
-- An `Option` that is `None` only fails `Required`. An empty text is still checked.
+- Import the first rule of a line. Those after a dot come with it.
+- The compiler finds a misspelled field or rule. A rule that doesn't fit the type of its field
+  is an error on every request, so your first test finds it.
+- An `Option` that is `None` only fails `required()`. An empty text is still checked.
 - Your own rule takes the text, and gives what is wrong or an empty text:
 
 ```xenith
@@ -228,12 +229,41 @@ function is_color(text: string) -> string {
 }
 ```
 
-- To use rules twice, keep them: `const PASSWORD: list<Rule> = [Min(10), Max(200)];`.
 - `data.problems({ ... })` gives the problems as a list instead, for a handler that answers with
   a page. `fail_with(422, problems)` is the answer that `validate` gives.
 - A struct inside another has its own rules: `order.address.validate({ ... })`.
 - A field that is missing or has the wrong type is found before the rules, by `read_json`. That
   answer has only the `error`.
+
+### Types in their own files
+
+In a larger site, keep what clients send and get in a folder `types`, with a file for each
+controller. The rules of a struct are its function `rules`:
+
+```xenith
+# types/auth.xen
+grab { required, email, min, Rules } from "luxid";
+
+export struct NewAccount {
+    name: string,
+    email: string,
+    password: string
+}
+
+export function NewAccount::rules() -> Rules<NewAccount> {
+    return {
+        name: required().max(100),
+        email: email().max(200),
+        password: min(10).max(200)
+    };
+}
+```
+
+```xenith
+# controllers/auth.xen
+let data: NewAccount = request.read_json();
+let validated = data.validate(NewAccount::rules());
+```
 
 ## Responses
 
