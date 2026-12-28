@@ -28,18 +28,18 @@ function index(database: i64) -> Response {
 }
 
 function create(database: i64, request: Request) -> Response {
-    let note: NewNote = request.read_json();
-    note.validate({ "title": [Required, Max(200)] });
+    let data: NewNote = request.read_json();
+    data.validate({ "title": [Required, Max(200)] });
 
     let query = prepare(database, "insert into notes (title) values (?) returning id");
-    bind_string(query, 1, note.title);
+    bind_string(query, 1, data.title);
     step(query);
     let id = column_i64(query, 0);
     finalize(query);
 
     return json(Note {
         id: id,
-        title: note.title
+        title: data.title
     }).with_status(201);
 }
 

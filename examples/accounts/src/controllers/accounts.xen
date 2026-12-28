@@ -33,11 +33,11 @@ function sign_up_page(problem: string) -> Response {
 }
 
 function sign_in(database: i64, request: Request) -> Response {
-    let form: SignIn = request.read_form();
-    let account = find_account(database, form.email);
+    let data: SignIn = request.read_form();
+    let account = find_account(database, data.email);
 
     # Without an account this takes as long, and nothing fits.
-    if (!check_password(form.password, account.password)) {
+    if (!check_password(data.password, account.password)) {
         return sign_in_page("Wrong email or password").with_status(401);
     }
 
@@ -45,27 +45,27 @@ function sign_in(database: i64, request: Request) -> Response {
 }
 
 function sign_up(database: i64, request: Request) -> Response {
-    let form: SignUp = request.read_form();
-    let wrong = form.problems({
+    let data: SignUp = request.read_form();
+    let wrong = data.problems({
         "email": [Email, Max(200)],
         "name": [Required, Max(100)],
         "password": [Min(12), Max(200)]
     });
     if (len(wrong) > 0) return sign_up_page("The " + wrong[0].message).with_status(422);
 
-    let hash = hash_password(form.password);
+    let hash = hash_password(data.password);
 
     # Nothing comes back if the address has an account.
     let query = prepare(database, "insert into accounts (email, name, password) values (?, ?, ?) on conflict do nothing returning id");
-    bind_string(query, 1, form.email);
-    bind_string(query, 2, form.name);
+    bind_string(query, 1, data.email);
+    bind_string(query, 2, data.name);
     bind_string(query, 3, hash);
     let id = step(query) ? column_i64(query, 0) : 0i64;
     finalize(query);
 
     if (id == 0) return sign_up_page("This email has an account").with_status(422);
 
-    return welcome(id, form.name);
+    return welcome(id, data.name);
 }
 
 # Ends the session that was there, so that nothing of someone else stays in it.
