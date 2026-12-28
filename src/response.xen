@@ -73,6 +73,11 @@ export function sized_stream(kind: string, length: i64, work: fn(Stream) -> null
     return response;
 }
 
+# For a request without a token, or with one that isn't right.
+export function sign_in_first() -> Response {
+    return fail(401, "sign in first").with_header("WWW-Authenticate", "Bearer");
+}
+
 # Only a status, such as 204.
 export function empty(status: i32) -> Response {
     return Response {

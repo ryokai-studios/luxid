@@ -1,7 +1,7 @@
 grab { from_bytes, TextError } from "std::text";
 grab { Outcome } from "std::outcome";
 grab { write_stderr_line } from "std::io";
-grab { Response, fail, fail_with } from "response";
+grab { Response, fail, fail_with, sign_in_first } from "response";
 grab { INVALID, Problem } from "validation";
 grab { parse_url_query, parse_fields, position_in } from "url";
 grab { slice, starts_with, split, trim, lower } from "std::text";
@@ -10,6 +10,9 @@ grab { Upload, Parts, parse_parts, attributes } from "uploads";
 # How an error starts that is about what the client sent.
 const BAD_BODY: string = "bad body: ";
 const WRONG_KIND: string = "wrong kind of body: ";
+
+# The error of a token that is ours, but holds something else than the handler wants.
+export const OLD_TOKEN: string = "the token holds something else";
 
 # How a browser sends a form, without files and with them.
 const FORM: string = "application/x-www-form-urlencoded";
@@ -40,7 +43,8 @@ export struct Request {
 }
 
 # Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
-# so that every middleware before it sees that. One about what the client sent is a 422 or 415.
+# so that every middleware before it sees that. One about what the client sent is a 422, 415
+# or 401.
 export function next(request: Request) -> Response {
     let handler = request.chain[request.position];
     let mut inner = request;
@@ -52,6 +56,7 @@ export function next(request: Request) -> Response {
         if (starts_with(error.message, BAD_BODY)) {
             return fail(422, slice(error.message, len(BAD_BODY), len(error.message)));
         }
+        if (error.message == OLD_TOKEN) return sign_in_first();
         if (starts_with(error.message, WRONG_KIND)) {
             return fail(415, slice(error.message, len(WRONG_KIND), len(error.message)));
         }

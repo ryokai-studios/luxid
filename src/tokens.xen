@@ -1,0 +1,146 @@
+grab { hmac_sha256, same } from "std::crypto";
+grab { to_base64url, from_base64url } from "std::bytes";
+grab { from_bytes, lower, slice, split, starts_with } from "std::text";
+grab { unix_seconds } from "std::time";
+grab { fields_of, name_of } from "std::types";
+grab { Request, next, header, value, with_value, OLD_TOKEN } from "request";
+grab { Response, sign_in_first } from "response";
+
+export struct JwtOptions {
+    # How long a token lasts, in seconds. Nothing can end it before that.
+    max_age: i64 = 3600i64
+}
+
+# Makes and reads JSON Web Tokens, signed with HMAC-SHA256.
+export struct Jwt {
+    key: bytes,
+    max_age: i64
+}
+
+struct Head {
+    alg: string,
+    # What a reader has to understand. Luxid knows none of it.
+    crit: Option<list<string>> = None
+}
+
+struct Times {
+    exp: i64,
+    nbf: i64 = 0
+}
+
+const HEAD: string = "{{\"alg\":\"HS256\",\"typ\":\"JWT\"}}";
+
+# What `sign` writes itself.
+const OWN: list<string> = ["iat", "exp", "nbf"];
+
+# The name that `signed_in` leaves the claims under.
+const CLAIMS: string = "luxid.claims";
+
+# `let tokens = jwt(secret, { max_age: 900 });`
+export function jwt(secret: string, options: JwtOptions) -> Jwt {
+    if (len(secret) < 32) panic("the secret for tokens needs at least 32 characters");
+    if (options.max_age < 1) panic("tokens need a max_age above zero");
+
+    return Jwt {
+        key: bytes(secret),
+        max_age: options.max_age
+    };
+}
+
+# A token that holds a struct of yours: `tokens.sign(Visitor { user: 7 })`. Whoever has it can
+# read it, but not change it.
+export function Jwt::sign<T>(tokens: Jwt, claims: T) -> string {
+    for (field in fields_of<T>()) {
+        if (contains(OWN, field.name)) panic("`{name_of<T>()}` can't have a field `{field.name}`: `sign` sets it");
+    }
+
+    let own = serialize(claims);
+    let now = unix_seconds();
+    let start = own == "{{}}" ? "{{" : slice(own, 0, len(own) - 1) + ",";
+    let body = start + "\"iat\":{now},\"exp\":{now + tokens.max_age}}}";
+    let text = to_base64url(bytes(HEAD)) + "." + to_base64url(bytes(body));
+
+    return text + "." + to_base64url(hmac_sha256(tokens.key, bytes(text)));
+}
+
+# What a token holds, or `None` if it isn't ours, was changed or is too old:
+# `let visitor: Option<Visitor> = tokens.read(token);`.
+export function Jwt::read<T>(tokens: Jwt, token: string) -> Option<T> {
+    let body = body_of(tokens, token);
+    if (body == "") return None;
+
+    try {
+        return Some(deserialize(body));
+    } catch (error) {
+        # Ours, but made for something else, or by another version of the site.
+        return None;
+    }
+}
+
+# A middleware for routes that need a token: `users().all_with(tokens.signed_in())`. The client
+# sends it as `Authorization: Bearer ...`, and handlers read it with `request.claims()`.
+export function Jwt::signed_in(tokens: Jwt) -> fn(Request) -> Response {
+    return fn(request: Request) -> Response {
+        let body = body_of(tokens, sent_token(request));
+        if (body == "") return sign_in_first();
+
+        return request.with_value(CLAIMS, body).next();
+    };
+}
+
+# What the token of this request holds: `let visitor: Visitor = request.claims();`. The route
+# needs `signed_in`. If the token holds something else, the client gets a 401.
+export function claims<T>(request: Request) -> T {
+    if (!contains(request.values, CLAIMS)) panic("this route has no tokens: add `.with(tokens.signed_in())`");
+
+    try {
+        return deserialize(request.value(CLAIMS));
+    } catch (error) {
+        panic(OLD_TOKEN);
+    }
+}
+
+function sent_token(request: Request) -> string {
+    let sent = request.header("authorization", "");
+
+    return starts_with(lower(sent), "bearer ") ? slice(sent, 7, len(sent)) : "";
+}
+
+# The JSON in a token that is right, or an empty text.
+function body_of(tokens: Jwt, token: string) -> string {
+    let parts = split(token, ".");
+    if (len(parts) != 3) return "";
+
+    let signed = match from_base64url(parts[2]) {
+        Some(data) => data
+        None => bytes("")
+    };
+    if (!same(signed, hmac_sha256(tokens.key, bytes(parts[0] + "." + parts[1])))) return "";
+
+    try {
+        # The token doesn't choose how it is checked: `none` and every other way are refused.
+        let head: Head = deserialize(decoded(parts[0]));
+        if (head.alg != "HS256" || head.crit != None) return "";
+
+        let body = decoded(parts[1]);
+        let times: Times = deserialize(body);
+        let now = unix_seconds();
+
+        return times.nbf <= now && now < times.exp ? body : "";
+    } catch (error) {
+        # Signed with the same secret, but not made as a token.
+        return "";
+    }
+}
+
+function decoded(part: string) -> string {
+    let data = match from_base64url(part) {
+        Some(data) => data
+        None => bytes("")
+    };
+
+    return match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}
