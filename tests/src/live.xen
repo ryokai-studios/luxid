@@ -75,13 +75,13 @@ struct Profile {
 }
 
 function send_profile(request: Request) -> Response {
-    let profile: Profile = request.read_form();
+    let data: Profile = request.read_form();
     let photo = request.upload("photo");
 
-    let tags = join(profile.tags, "+");
+    let tags = join(data.tags, "+");
     let more = len(request.uploads("more"));
 
-    return text("{profile.name} {tags} {photo.name} {photo.kind} [{text_of(photo.data)}] {more}");
+    return text("{data.name} {tags} {photo.name} {photo.kind} [{text_of(photo.data)}] {more}");
 }
 
 function posted(kind: string, body: string) -> string {

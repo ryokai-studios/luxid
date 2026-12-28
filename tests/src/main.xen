@@ -35,9 +35,9 @@ struct NewUser {
 }
 
 function create(request: Request) -> Response {
-    let user: NewUser = request.read_json();
+    let data: NewUser = request.read_json();
 
-    return text("{user.name} {user.age} {len(user.tags)}");
+    return text("{data.name} {data.age} {len(data.tags)}");
 }
 
 function sent(body: string) -> string {
@@ -122,8 +122,8 @@ function order_rules() -> map<string, list<Rule>> {
 
 function ordered(body: string) -> string {
     let site = router().add(post("/", fn(request: Request) -> Response {
-        let order: Order = request.read_json();
-        order.validate(order_rules());
+        let data: Order = request.read_json();
+        data.validate(order_rules());
 
         return text("fine");
     }));
