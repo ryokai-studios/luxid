@@ -1,7 +1,8 @@
 grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
-grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes } from "live";
+grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { http_date } from "luxid/date";
+grab { args } from "std::env";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
 grab { connect, read, write, close, timeout } from "std::net";
@@ -609,6 +610,11 @@ function files_stay_in_their_folder(address: string) -> null {
 }
 
 function main() -> i32 {
+    if (len(args()) > 2) {
+        serve_with_workers(args()[2]);
+        return 0;
+    }
+
     routes_are_found();
     mistakes_in_routes_are_errors();
     routes_nest();
@@ -665,6 +671,9 @@ function main() -> i32 {
     sockets_carry_messages(live.address);
     silent_sockets_are_asked(live.address);
     echo("live: ok");
+
+    workers_share_limits_and_rooms();
+    echo("workers: ok");
 
     # This stops both servers, so it is last.
     a_server_finishes(live.address, ended);

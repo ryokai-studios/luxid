@@ -1,9 +1,10 @@
-grab { router, get, post, text, html, json, fail, listen, stream, sized_stream, files, compress, limit, limit_by, client_address, websocket, test_request, Router, Request, Response, Stream, Upload, Socket, Message } from "luxid";
+grab { router, get, post, text, html, json, fail, listen, stream, sized_stream, files, compress, limit, limit_by, client_address, websocket, room, rooms, test_request, Router, Request, Response, Stream, Upload, Socket, Message, Room, Rooms } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { spawn } from "std::task";
 grab { run as run_program } from "std::process";
 grab { sleep_millis, monotonic_millis } from "std::time";
-grab { connect, read, write, close, timeout } from "std::net";
+grab { bind, local_address, connect, read, write, close, timeout } from "std::net";
+grab { args, exit } from "std::env";
 grab { from_bytes, starts_with, ends_with, split, join } from "std::text";
 grab { from_list, xor, slice as cut } from "std::bytes";
 grab { gunzip } from "std::compress";
@@ -310,9 +311,13 @@ function take(client: Client, size: i32) -> bytes {
 const KEY: string = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
 function open_socket(address: string) -> Client {
+    return open_at(address, "/socket");
+}
+
+function open_at(address: string, path: string) -> Client {
     let connection = connect(address);
     timeout(connection, 5000i64, 5000i64);
-    write(connection, bytes("GET /socket HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n" + KEY + "\r\n"));
+    write(connection, bytes("GET {path} HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n" + KEY + "\r\n"));
 
     let client = Client {
         connection: connection,
@@ -470,4 +475,165 @@ export function a_server_finishes(address: string, ended: map<string, string>) -
         refused = true;
     }
     check_true("nobody else gets in", refused);
+}
+
+# Everyone in a room gets what one of them says. "leave" leaves it.
+function chat(room: Room, socket: Socket) -> null {
+    room.join(socket);
+    socket.send("in");
+
+    while (socket.is_open()) {
+        let text = match socket.receive_text() {
+            Some(text) => text
+            None => ""
+        };
+        if (text == "leave") {
+            room.leave(socket);
+            socket.send("out");
+            skip;
+        }
+        if (text == "bytes") {
+            room.send_bytes(from_list([65, 66]));
+            skip;
+        }
+        if (text != "") room.send(text);
+    }
+}
+
+function worker() -> string {
+    return match run_program("sh", ["-c", "echo $PPID"]) {
+        Pass(output) => output.stdout
+        Fail(error) => error.message
+    };
+}
+
+# What this program does when it is started again with an address: a site with three workers.
+export function serve_with_workers(address: string) -> null {
+    let server = listen(address, { workers: 3 });
+    let all = rooms();
+    let one = room("one");
+    let me = worker();
+
+    server.serve(router()
+        .add(get("/worker", fn(request: Request) -> Response => text(me)))
+        .add(get("/limited", fn(request: Request) -> Response => text("in")).with(limit({ requests: 5, seconds: 600 })))
+        .add(get("/other", fn(request: Request) -> Response => text("in")).with(limit({ requests: 7, seconds: 600 })))
+        .add(get("/crash", fn(request: Request) -> Response {
+            exit(3);
+            return text("");
+        }))
+        .add(get("/stop", fn(request: Request) -> Response {
+            run_program("sh", ["-c", "kill -TERM $(ps -o ppid= -p $PPID)"]);
+            return text("");
+        }))
+        .add(get("/room/one", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(one, socket))))
+        .add(get("/room/:name", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(all.room_for(request.param("name")), socket)))));
+}
+
+function plain(address: string, path: string) -> string {
+    return talk(address, ["GET {path} HTTP/1.0\r\n\r\n"]);
+}
+
+# The same while the server may not be there.
+function plain_or_nothing(address: string, path: string) -> string {
+    try {
+        return plain(address, path);
+    } catch (error) {
+    }
+
+    return "";
+}
+
+function text_from(number: i32) -> string {
+    return "{number}";
+}
+
+function let_in(address: string, path: string) -> i32 {
+    let mut count = 0;
+    for (i in range(0, 40)) if (status_of(plain(address, path)) == "200") count += 1;
+
+    return count;
+}
+
+# Sockets in a room, opened at the same time so that several workers get some.
+function gather(address: string, path: string, count: i32) -> list<Client> {
+    let mut people: list<Client> = [];
+    for (i in range(0, count)) people = append(people, open_at(address, path));
+    for (person in people) check("in", person.hear(), "129 in");
+
+    return people;
+}
+
+function all_hear(people: list<Client>, expected: string) -> null {
+    for (person in people) check("everyone hears", person.hear(), expected);
+}
+
+function leave_all(people: list<Client>) -> null {
+    for (person in people) close(person.connection);
+}
+
+export function workers_share_limits_and_rooms() -> null {
+    let listener = bind("127.0.0.1:0", 1i64);
+    let address = local_address(listener);
+    close(listener);
+
+    let ended: map<string, i32> = {};
+    let program = args()[0];
+    spawn(fn() -> null {
+        let status = match run_program(program, ["workers", address]) {
+            Pass(output) => output.status
+            Fail(error) => -1
+        };
+        let mut notes = ended;
+        notes["status"] = status;
+    });
+    let start = monotonic_millis();
+    while (status_of(plain_or_nothing(address, "/worker")) != "200") {
+        if (monotonic_millis() - start > 60000) panic("the workers don't start");
+        sleep_millis(20i64);
+    }
+
+    let mut seen: map<string, bool> = {};
+    for (i in range(0, 300)) if (len(seen) < 3) seen[plain(address, "/worker")] = true;
+    check_true("several workers answer", len(seen) > 1);
+
+    check("a limit for all workers", text_from(let_in(address, "/limited")), "5");
+    check("each limit counts for itself", text_from(let_in(address, "/other")), "7");
+
+    let people = gather(address, "/room/one", 12);
+    let others = gather(address, "/room/two", 3);
+    people[0].put(129, bytes("hello"));
+    all_hear(people, "129 hello");
+    for (i in range(0, 12)) people[i].put(129, bytes("m{i}"));
+
+    # In any order, but the same one for all of them.
+    let mut order: list<string> = [];
+    for (i in range(0, 12)) order = append(order, people[0].hear());
+    for (k in range(1, 12)) for (i in range(0, 12)) check("one order", people[k].hear(), order[i]);
+
+    people[3].put(129, bytes("bytes"));
+    all_hear(people, "130 AB");
+    people[1].put(129, bytes("leave"));
+    check("one leaves", people[1].hear(), "129 out");
+    people[2].put(129, bytes("bye"));
+    check("the rest hears", people[2].hear(), "129 bye");
+    others[0].put(129, bytes("two"));
+    # The first that these hear, so nothing came from the other room.
+    all_hear(others, "129 two");
+    people[1].put(129, bytes("leave"));
+    check("nothing after leaving", people[1].hear(), "129 out");
+    leave_all(people);
+    leave_all(others);
+
+    # The limit outlives a worker, and so do the rooms.
+    plain(address, "/crash");
+    check("after a crash", text_from(let_in(address, "/limited")), "0");
+    let again = gather(address, "/room/one", 6);
+    again[5].put(129, bytes("still here"));
+    all_hear(again, "129 still here");
+
+    plain(address, "/stop");
+    all_hear(again, "closed 1001");
+    leave_all(again);
+    while (!contains(ended, "status")) sleep_millis(5i64);
 }
