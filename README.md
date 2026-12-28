@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs [Xenith](https://github.com/jhayonline/xenith) 0.8.9 or newer. Get a copy of it:
+Luxid needs [Xenith](https://github.com/jhayonline/xenith) 0.8.10 or newer. Get a copy of it:
 
 ```sh
 git clone https://github.com/ryokai-studios/luxid.git ~/luxid
@@ -93,9 +93,9 @@ function show(request: Request) -> Response {
 | `request.header("accept", "")` | a header, by its name in lower case |
 | `request.cookie("theme", "light")` | a cookie |
 | `request.session("user", "")` | a value in the [session](#sessions) |
-| `request.read_json<User>()` | the JSON in the body as a `User` |
-| `request.read_form<SignUp>()` | the form in the body as a `SignUp` |
-| `request.read_query<Search>()` | everything after the `?` as a `Search` |
+| `let user: User = request.read_json();` | the JSON in the body as a `User` |
+| `let form: SignUp = request.read_form();` | the form in the body as a `SignUp` |
+| `let search: Search = request.read_query();` | everything after the `?` as a `Search` |
 | `request.read_text()` | an `Outcome` with the body as text |
 | `request.method`, `path`, `body`, `peer` | as they came |
 
@@ -109,7 +109,7 @@ struct NewUser {
 }
 
 function create(request: Request) -> Response {
-    let user = request.read_json<NewUser>();
+    let user: NewUser = request.read_json();
 
     return json(user).with_status(201);
 }
@@ -133,7 +133,7 @@ struct SignUp {
 }
 
 function sign_up(request: Request) -> Response {
-    let form = request.read_form<SignUp>();
+    let form: SignUp = request.read_form();
 
     return redirect("/welcome");
 }
@@ -151,7 +151,7 @@ With `<form method="post" enctype="multipart/form-data">`, a form can bring file
 
 ```xenith
 function add_photo(request: Request) -> Response {
-    let form = request.read_form<NewPhoto>();
+    let form: NewPhoto = request.read_form();
     let photo = request.upload("photo");
     let name = photo.save_in("photos");
 
