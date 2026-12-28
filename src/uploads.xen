@@ -1,0 +1,179 @@
+grab { split, trim, lower, slice, starts_with, ends_with, from_bytes, replace } from "std::text";
+grab { slice as cut, index_of_from } from "std::bytes";
+grab { write_bytes } from "std::fs";
+grab { position_in, decode_url } from "url";
+grab { safe_ending } from "kinds";
+grab { random_name } from "words";
+
+# A file that came with a form.
+export struct Upload {
+    # The name of its field.
+    field: string,
+    # What the file was called, and what it is. Both are what the client says, and may be wrong.
+    name: string,
+    kind: string,
+    data: bytes
+}
+
+# What a form with files has.
+export struct Parts {
+    fields: map<string, list<string>>,
+    files: list<Upload>
+}
+
+# So that nobody can keep the server busy with them.
+const MOST_PARTS: i32 = 1000;
+const HEAD_LIMIT: i32 = 8192;
+
+# Writes the file into a folder under a new name that nobody can guess, and gives that name.
+# It keeps its ending if that is safe to show on the site, so not `.html`.
+export function save_in(upload: Upload, folder: string) -> string {
+    let name = random_name() + safe_ending(upload.name);
+
+    return match write_bytes(folder + "/" + name, upload.data) {
+        Pass(done) => name
+        Fail(error) => unwritable(folder, error.message)
+    };
+}
+
+function unwritable(folder: string, problem: string) -> string {
+    panic("{folder}: {problem}");
+
+    return "";
+}
+
+function position(data: bytes, part: bytes, start: i32) -> i32 {
+    return match index_of_from(data, part, start) {
+        Some(at) => at
+        None => -1
+    };
+}
+
+function utf8(data: bytes) -> string {
+    return match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => not_text()
+    };
+}
+
+function not_text() -> string {
+    panic("a field isn't UTF-8 text");
+
+    return "";
+}
+
+# The values in a header, such as `name` and `filename` in `form-data; name="a"; filename="b"`.
+export function attributes(header: string) -> map<string, string> {
+    let data = bytes(header);
+    let mut found: map<string, string> = {};
+    let mut start = 0;
+    let mut quoted = false;
+
+    for (at in range(0, len(data) + 1)) {
+        if (at < len(data) && data[at] == 34) quoted = !quoted;
+        if (at < len(data) && (quoted || data[at] != 59)) skip;
+
+        let piece = trim(slice(header, start, at));
+        start = at + 1;
+
+        let equals = position_in(piece, "=");
+        if (equals < 0) skip;
+
+        let value = trim(slice(piece, equals + 1, len(piece)));
+        let in_quotes = len(value) > 1 && starts_with(value, "\"") && ends_with(value, "\"");
+        found[lower(trim(slice(piece, 0, equals)))] = in_quotes ? slice(value, 1, len(value) - 1) : value;
+    }
+
+    return found;
+}
+
+# Browsers write these three so that they can't end a header.
+function unescaped(name: string) -> string {
+    return name.replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n");
+}
+
+# The name of a file without folders, which some clients send along.
+function last_part(name: string) -> string {
+    let parts = split(name.replace("\\", "/"), "/");
+
+    return parts[len(parts) - 1];
+}
+
+# What the file is called. `filename*` is for names beyond ASCII: `UTF-8''%C3%A9.png`.
+function file_name(about: map<string, string>) -> string {
+    if (!contains(about, "filename*")) return last_part(unescaped(about["filename"]));
+
+    let parts = split(about["filename*"], "''");
+
+    return last_part(decode_url(parts[len(parts) - 1], false));
+}
+
+# Takes the body of a form with files apart.
+export function parse_parts(body: bytes, boundary: string) -> Parts {
+    if (boundary == "" || len(boundary) > 70) panic("the form has no boundary");
+
+    let mut fields: map<string, list<string>> = {};
+    let mut files: list<Upload> = [];
+    let first = bytes("--" + boundary);
+    let between = bytes("\r\n--" + boundary);
+    let mut at = position(body, first, 0);
+    if (at != 0) panic("the form doesn't start with its boundary");
+    at = len(first);
+    let mut count = 0;
+
+    while (true) {
+        if (len(body) < at + 2) panic("the form ends too early");
+        if (body[at] == 45 && body[at + 1] == 45) stop;
+        if (body[at] != 13 || body[at + 1] != 10) panic("the form has something after a boundary");
+
+        count += 1;
+        if (count > MOST_PARTS) panic("there are more than {MOST_PARTS} fields");
+
+        # From the line break before, so that a part without headers is found too.
+        let head_end = position(body, bytes("\r\n\r\n"), at);
+        if (head_end < 0) panic("the form ends too early");
+        if (head_end - at > HEAD_LIMIT) panic("a field has too much in its head");
+
+        let mut about: map<string, string> = {};
+        let mut kind = "application/octet-stream";
+        for (line in split(utf8(cut(body, at, head_end)), "\r\n")) {
+            let colon = position_in(line, ":");
+            if (colon < 0) skip;
+
+            let name = lower(trim(slice(line, 0, colon)));
+            let value = trim(slice(line, colon + 1, len(line)));
+            if (name == "content-disposition") about = attributes(value);
+            if (name == "content-type") kind = value;
+        }
+
+        let end = position(body, between, head_end + 2);
+        if (end < 0) panic("the form ends too early");
+
+        let data = cut(body, head_end + 4 < end ? head_end + 4 : end, end);
+        let field = contains(about, "name") ? unescaped(about["name"]) : "";
+        if (field == "") panic("a field has no name");
+        at = end + len(between);
+
+        if (!contains(about, "filename") && !contains(about, "filename*")) {
+            let text = utf8(data);
+            fields[field] = contains(fields, field) ? append(fields[field], text) : [text];
+            skip;
+        }
+
+        # A field for a file in which nobody chose one.
+        let name = file_name(about);
+        if (name == "" && len(data) == 0) skip;
+
+        files = append(files, Upload {
+            field: field,
+            name: name,
+            kind: kind,
+            data: data
+        });
+    }
+
+    return Parts {
+        fields: fields,
+        files: files
+    };
+}

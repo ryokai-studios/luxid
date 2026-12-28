@@ -4,13 +4,15 @@ grab { write_stderr_line } from "std::io";
 grab { Response, fail } from "response";
 grab { parse_url_query, parse_fields, position_in } from "url";
 grab { slice, starts_with, split, trim, lower } from "std::text";
+grab { Upload, Parts, parse_parts, attributes } from "uploads";
 
 # How an error starts that is about what the client sent.
 const BAD_BODY: string = "bad body: ";
 const WRONG_KIND: string = "wrong kind of body: ";
 
-# How a browser sends a form without files.
+# How a browser sends a form, without files and with them.
 const FORM: string = "application/x-www-form-urlencoded";
+const FORM_WITH_FILES: string = "multipart/form-data";
 
 # What a client asked for.
 export struct Request {
@@ -140,7 +142,9 @@ export function read_json<T>(request: Request) -> T {
 # its fields. What doesn't fit is a 422, as for `read_json`.
 export function read_form<T>(request: Request) -> T {
     let kind = request.header("content-type", FORM);
-    if (lower(trim(split(kind, ";")[0])) != FORM) panic(WRONG_KIND + "expected " + FORM);
+    let name = lower(trim(split(kind, ";")[0]));
+    if (name == FORM_WITH_FILES) return decode_fields<T>(request.parts().fields);
+    if (name != FORM) panic(WRONG_KIND + "expected " + FORM);
 
     let text = match from_bytes(request.body) {
         Pass(text) => text
@@ -161,6 +165,44 @@ function fields_to<T>(text: string) -> T {
     } catch (error) {
         panic(BAD_BODY + error.message);
     }
+}
+
+function decode_fields<T>(fields: map<string, list<string>>) -> T {
+    try {
+        return fields_decode<T>(fields);
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+function parts(request: Request) -> Parts {
+    let kind = request.header("content-type", "");
+    if (lower(trim(split(kind, ";")[0])) != FORM_WITH_FILES) panic(WRONG_KIND + "expected " + FORM_WITH_FILES);
+
+    let about = attributes(kind);
+
+    try {
+        return parse_parts(request.body, contains(about, "boundary") ? about["boundary"] : "");
+    } catch (error) {
+        panic(BAD_BODY + error.message);
+    }
+}
+
+# Every file that the form has in the field `name`. The form needs
+# `enctype="multipart/form-data"`.
+export function uploads(request: Request, name: string) -> list<Upload> {
+    let mut found: list<Upload> = [];
+    for (file in request.parts().files) if (file.field == name) found = append(found, file);
+
+    return found;
+}
+
+# The file in the field `name`. Without one, the client gets a 422.
+export function upload(request: Request, name: string) -> Upload {
+    let found = request.uploads(name);
+    if (len(found) == 0) panic(BAD_BODY + name + " is missing");
+
+    return found[0];
 }
 
 function bad_body(problem: string) -> string {
