@@ -1,4 +1,4 @@
-grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, files, file, SameSite, Cookie } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie } from "luxid";
 grab { http_date } from "luxid/date";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
@@ -198,6 +198,78 @@ function sessions_need_their_middleware() -> null {
     } catch (error) {
         check("a short secret", error.message, "the secret for sessions needs at least 32 characters");
     }
+}
+
+function from_origin(site: Router, method: string, path: string, origin: string) -> Response {
+    return site.handle(test_request(method, path, "").with_header("Origin", origin));
+}
+
+# What a browser asks before a request that a plain form couldn't send.
+function preflight(site: Router, origin: string) -> Response {
+    return site.handle(test_request("OPTIONS", "/", "").with_header("Origin", origin).with_header("Access-Control-Request-Method", "PUT"));
+}
+
+function refuses_cors(name: string, options: CorsOptions, message: string) -> null {
+    refuses(name, fn() -> Response {
+        cors(options);
+
+        return text("");
+    }, message);
+}
+
+function other_sites_are_let_in() -> null {
+    let app = "https://app.example.com";
+    let routes = router().add(get("/", named("home"))).add(get("/crash", crash));
+    let site = routes
+        .layer(cors({ origins: [app, "http://localhost:3000"], credentials: true, exposed: ["X-Total"] }))
+        .layer(gate_unless_home);
+    let origin = "Access-Control-Allow-Origin";
+
+    let known = from_origin(site, "GET", "/", app);
+    check("a known origin", show(known) + " " + header_of(known, origin), "200 home " + app);
+    check("its cookies and headers", header_of(known, "Access-Control-Allow-Credentials") + " " + header_of(known, "Access-Control-Expose-Headers") + " " + header_of(known, "Vary"), "true X-Total Origin");
+    check("the other one", header_of(from_origin(site, "GET", "/", "http://localhost:3000"), origin), "http://localhost:3000");
+
+    for (wrong in ["https://evil.com", "https://app.example.com.evil.com", "http://app.example.com", "https://app.example.com:444", "null"]) {
+        let answer = from_origin(site, "GET", "/", wrong);
+        check(wrong, show(answer) + header_of(answer, origin) + header_of(answer, "Access-Control-Allow-Credentials") + " " + header_of(answer, "Vary"), "200 home Origin");
+        let asks = preflight(site, wrong);
+        check("{wrong} asks", "{asks.status}" + header_of(asks, origin), "403");
+    }
+
+    let same = site.handle(test_request("GET", "/", ""));
+    check("no origin", show(same) + header_of(same, origin) + " " + header_of(same, "Vary"), "200 home Origin");
+    check("an error can be read too", show(from_origin(site, "GET", "/crash", app)) + header_of(from_origin(site, "GET", "/crash", app), origin), "401 " + app);
+
+    let asked = preflight(site, app);
+    check("a question", show(asked) + header_of(asked, origin) + " " + header_of(asked, "Access-Control-Allow-Credentials"), "204 " + app + " true");
+    check("the methods", header_of(asked, "Access-Control-Allow-Methods"), "GET, HEAD, POST, PUT, PATCH, DELETE");
+    check("the headers", header_of(asked, "Access-Control-Allow-Headers") + " " + header_of(asked, "Access-Control-Max-Age"), "Content-Type, Authorization 600");
+    check("OPTIONS that is no question", show(from_origin(routes.layer(cors({ origins: ["*"] })), "OPTIONS", "/", app)), "405 {{\"error\":\"Method Not Allowed\"}}");
+
+    let open = from_origin(routes.layer(cors({ origins: ["*"] })), "GET", "/", "https://any.com");
+    check("everyone", header_of(open, origin) + header_of(open, "Vary"), "*");
+
+    refuses_cors("nobody", { origins: none() }, "cors needs at least one origin");
+    refuses_cors("cookies for everyone", { origins: ["*"], credentials: true }, "cors can't have credentials for *: name the origins");
+    refuses_cors("everyone and more", { origins: ["*", app] }, "cors has * and other origins: * is all of them");
+    refuses_cors("a slash at the end", { origins: [app + "/"] }, "the origin https://app.example.com/ has to be like https://example.com, with nothing after the host");
+    refuses_cors("no scheme", { origins: ["example.com"] }, "the origin example.com has to be like https://example.com, with nothing after the host");
+    refuses_cors("a pattern", { origins: ["https://*.example.com"] }, "the origin https://*.example.com can't have a * in it");
+    refuses_cors("capitals", { origins: ["https://Example.com"] }, "the origin https://Example.com has to be in lower case");
+}
+
+function none() -> list<string> {
+    let none: list<string> = [];
+
+    return none;
+}
+
+# A middleware after `cors`, which a browser's question must not reach.
+function gate_unless_home(request: Request) -> Response {
+    if (request.method == "OPTIONS" || request.path != "/") return empty(401);
+
+    return request.next();
 }
 
 function files_are_served() -> null {
@@ -615,6 +687,7 @@ function main() -> i32 {
     sessions_are_kept();
     changed_sessions_are_nobody();
     sessions_need_their_middleware();
+    other_sites_are_let_in();
     files_are_served();
     sessions_end_and_are_renewed();
     echo("routing: ok");
