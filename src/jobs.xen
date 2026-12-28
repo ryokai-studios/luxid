@@ -1,0 +1,370 @@
+grab { Database, PrimaryKey, Table } from "xorm";
+grab { SchemaManager, Table as TableSchema, ColumnDef, Index } from "xorm/migration";
+grab { write_stderr_line } from "std::io";
+grab { slice } from "std::text";
+grab { DateTime, monotonic_millis, sleep_millis } from "std::time";
+grab { name_of } from "std::types";
+
+# Work that is done after the answer, by this process or another one. It is in the database, so
+# it isn't lost when the program stops.
+export struct Job {
+    table: Table = "jobs",
+    id: PrimaryKey<i64> = 0,
+    # The name of the struct, and its fields as JSON.
+    name: string,
+    data: string,
+    # How often somebody began with it.
+    tries: i32 = 0,
+    # When it can begin. While it runs, it is when others may think that its process is gone.
+    run_at: DateTime,
+    created_at: DateTime,
+    # Why it went wrong the last time.
+    error: string = "",
+    # When it went wrong for the last time that was allowed.
+    failed_at: Option<DateTime> = None
+}
+
+export struct WorkerOptions {
+    # How many jobs may run at the same moment.
+    at_once: i32 = 5,
+    # How often a job may go wrong. Then it stays in the table, and nobody tries it again.
+    tries: i32 = 10,
+    # How long to wait before looking for new jobs.
+    poll_ms: i64 = 1000,
+    # How long the jobs that are left may take when the program stops.
+    stop_ms: i64 = 10000
+}
+
+export struct Worker<S> {
+    db: Database,
+    state: S,
+    options: WorkerOptions,
+    # What does the jobs of each name, from their JSON.
+    handlers: map<string, fn(string) -> null>,
+    # Lists of one item, so that all copies see what changes.
+    busy: list<i32>,
+    is_running: list<bool>,
+    is_stopping: list<bool>
+}
+
+# A job is over when nobody says for so many seconds that it still runs.
+const ALIVE: i64 = 60;
+
+const FIRST_WAIT: i64 = 10;
+const LONGEST_WAIT: i64 = 3600;
+
+# --- Adding jobs ---
+
+# Leaves work for a worker: `await enqueue(db, SendWelcome { user_id: 7 });`. In a transaction,
+# the job is only there if the transaction is committed.
+export async function enqueue<T, C>(db: C, work: T) -> null {
+    await enqueue_in(db, 0, work);
+}
+
+# The same, but not before so many seconds have gone by.
+export async function enqueue_in<T, C>(db: C, seconds: i64, work: T) -> null {
+    let now = DateTime::now();
+
+    await Job {
+        name: name_of<T>(),
+        data: serialize(work),
+        run_at: now.add_seconds(seconds),
+        created_at: now
+    }.insert(db);
+}
+
+# Lets the jobs begin again that nobody tries any more, and gives how many there were.
+export async function retry_failed<C>(db: C) -> i64 {
+    let nothing: Option<DateTime> = None;
+
+    return await Job::update_many()
+        .set(Job::failed_at, nothing)
+        .set(Job::tries, 0)
+        .set(Job::run_at, DateTime::now())
+        .filter(Job::failed_at.is_not_null())
+        .exec(db);
+}
+
+# --- The worker ---
+
+# Does the jobs in the database: `worker(db, state, {}).on(send_welcome).start()`. Each handler
+# gets `state` and the struct of the job.
+export function worker<S>(db: Database, state: S, options: WorkerOptions) -> Worker<S> {
+    if (options.at_once < 1 || options.tries < 1 || options.poll_ms < 1) panic("a worker needs options above zero");
+
+    return Worker<S> {
+        db: db,
+        state: state,
+        options: options,
+        handlers: {},
+        busy: [0],
+        is_running: [false],
+        is_stopping: [false]
+    };
+}
+
+# The type of the last parameter says which jobs this handler does.
+export function Worker::on<S, T>(worker: Worker<S>, handler: fn(S, T) -> null) -> Worker<S> {
+    let name = name_of<T>();
+    if (contains(worker.handlers, name)) panic("there are two handlers for the job `{name}`");
+
+    let state = worker.state;
+    let mut handlers: map<string, fn(string) -> null> = {};
+    for (known, kept in worker.handlers) handlers[known] = kept;
+    handlers[name] = fn(data: string) -> null {
+        let work: T = deserialize(data);
+        handler(state, work);
+    };
+
+    let mut changed = worker;
+    changed.handlers = handlers;
+
+    return changed;
+}
+
+# Does jobs until `stop`, next to everything else that the program does.
+export function Worker::start<S>(worker: Worker<S>) -> Worker<S> {
+    let mut is_running = worker.is_running;
+    if (is_running[0]) panic("this worker has started already");
+
+    is_running[0] = true;
+    work_on(worker);
+
+    return worker;
+}
+
+# Takes no new jobs, and waits for those that run. One that takes too long begins again later,
+# here or in another process.
+export async function Worker::stop<S>(worker: Worker<S>) -> null {
+    let mut is_stopping = worker.is_stopping;
+    is_stopping[0] = true;
+
+    let deadline = monotonic_millis() + worker.options.stop_ms;
+    while (worker.is_running[0] || worker.busy[0] > 0) {
+        if (monotonic_millis() > deadline) {
+            write_stderr_line("{worker.busy[0]} jobs weren't finished");
+            return;
+        }
+        sleep_millis(5);
+    }
+}
+
+# Does all jobs that can begin now, one after another, and gives how many there were. For tests,
+# instead of `start`.
+export async function Worker::run_ready<S>(worker: Worker<S>) -> i32 {
+    let mut count = 0;
+    while (true) {
+        let jobs = await take(worker, 1);
+        if (len(jobs) == 0) stop;
+
+        await carry_out(worker, jobs[0]);
+        count += 1;
+    }
+
+    return count;
+}
+
+async function work_on<S>(worker: Worker<S>) -> null {
+    let mut busy = worker.busy;
+    let mut is_running = worker.is_running;
+
+    while (!worker.is_stopping[0]) {
+        let mut found = false;
+        try {
+            let free = worker.options.at_once - busy[0];
+            for (job in await take(worker, free)) {
+                found = true;
+                busy[0] += 1;
+                work_off(worker, job);
+            }
+        } catch (error) {
+            write_stderr_line("looking for jobs: {error.message}");
+        }
+
+        if (!found) rest(worker);
+    }
+
+    is_running[0] = false;
+}
+
+async function work_off<S>(worker: Worker<S>, job: Job) -> null {
+    let mut busy = worker.busy;
+    await carry_out(worker, job);
+    busy[0] -= 1;
+}
+
+# Waits until it is time to look again, or to stop.
+function rest<S>(worker: Worker<S>) -> null {
+    let until = monotonic_millis() + worker.options.poll_ms;
+    while (!worker.is_stopping[0] && monotonic_millis() < until) {
+        let left = until - monotonic_millis();
+        sleep_millis(left < 50 ? left : 50i64);
+    }
+}
+
+# At most so many jobs that are ours now. Of all processes that see a job, only one gets it.
+async function take<S>(worker: Worker<S>, most: i32) -> list<Job> {
+    let mut taken: list<Job> = [];
+    let mut names: list<string> = [];
+    for (name, handler in worker.handlers) names = names.append(name);
+    if (most < 1 || len(names) == 0) return taken;
+
+    # Others look at the same jobs, so some may be gone.
+    let now = DateTime::now();
+    let ready = await Job::find()
+        .filter(Job::failed_at.is_null())
+        .filter(Job::run_at.lte(now))
+        .filter(Job::name.is_in(names))
+        .order_by_asc(Job::run_at)
+        .limit(i64(most) * 4)
+        .all(worker.db);
+
+    for (job in ready) {
+        if (len(taken) == most) stop;
+
+        let claimed = await Job::update_many()
+            .set(Job::tries, job.tries + 1)
+            .set(Job::run_at, DateTime::now().add_seconds(ALIVE))
+            .filter(Job::id.eq(job.id))
+            .filter(Job::tries.eq(job.tries))
+            .filter(Job::run_at.lte(now))
+            .exec(worker.db);
+        if (claimed == 0i64) skip;
+
+        let mut mine = job;
+        mine.tries += 1;
+        taken = taken.append(mine);
+    }
+
+    return taken;
+}
+
+# --- One job ---
+
+async function carry_out<S>(worker: Worker<S>, job: Job) -> null {
+    let mut is_over = [false];
+    stay_alive(worker.db, job, is_over);
+
+    try {
+        let problem = problem_of(worker, job);
+        if (problem == "") await finish(worker.db, job);
+        else await try_again(worker, job, problem);
+    } catch (error) {
+        # The database is gone. Without a word from us, the job begins again in a minute.
+        write_stderr_line("job {job.name} {job.id}: {error.message}");
+    }
+
+    is_over[0] = true;
+}
+
+# Does the work, and gives what went wrong, or nothing.
+function problem_of<S>(worker: Worker<S>, job: Job) -> string {
+    # It began so often, and nobody could say how it ended.
+    if (job.tries > worker.options.tries) return "the program ended while it ran";
+
+    let handler = worker.handlers[job.name];
+    try {
+        handler(job.data);
+    } catch (error) {
+        return error.message == "" ? "an error without a message" : error.message;
+    }
+
+    return "";
+}
+
+# Whoever has the job has its number of tries. If it isn't ours any more, this finds nothing.
+async function finish(db: Database, job: Job) -> null {
+    await Job::delete_many().filter(Job::id.eq(job.id)).filter(Job::tries.eq(job.tries)).exec(db);
+}
+
+async function try_again<S>(worker: Worker<S>, job: Job, problem: string) -> null {
+    let now = DateTime::now();
+    let is_last = job.tries >= worker.options.tries;
+    let wait = wait_after(job.tries);
+    let failed_at: Option<DateTime> = is_last ? Some(now) : None;
+    write_stderr_line("job {job.name} {job.id}: {problem} (try {job.tries}, " + (is_last ? "the last one)" : "again in {wait} seconds)"));
+
+    await Job::update_many()
+        .set(Job::run_at, now.add_seconds(wait))
+        .set(Job::error, start_of(problem, 1000))
+        .set(Job::failed_at, failed_at)
+        .filter(Job::id.eq(job.id))
+        .filter(Job::tries.eq(job.tries))
+        .exec(worker.db);
+}
+
+# 10 seconds, then 20, 40 and so on, up to an hour.
+function wait_after(tries: i32) -> i64 {
+    let mut wait = FIRST_WAIT;
+    for (i in range(1, tries)) if (wait < LONGEST_WAIT) wait *= 2;
+
+    return wait < LONGEST_WAIT ? wait : LONGEST_WAIT;
+}
+
+# At most so many bytes of a text, without half a character at the end.
+function start_of(text: string, most: i32) -> string {
+    if (len(text) <= most) return text;
+
+    let data = bytes(text);
+    let mut end = most;
+    while (data[end] >= 128 && data[end] < 192) end -= 1;
+
+    return slice(text, 0, end);
+}
+
+# Says again and again that the job still runs, so that no other process begins with it.
+async function stay_alive(db: Database, job: Job, is_over: list<bool>) -> null {
+    let mut said = monotonic_millis();
+
+    while (!is_over[0]) {
+        sleep_millis(50);
+        if (is_over[0] || monotonic_millis() - said < ALIVE * 1000 / 4) skip;
+
+        said = monotonic_millis();
+        try {
+            await Job::update_many()
+                .set(Job::run_at, DateTime::now().add_seconds(ALIVE))
+                .filter(Job::id.eq(job.id))
+                .filter(Job::tries.eq(job.tries))
+                .exec(db);
+        } catch (error) {
+            write_stderr_line("job {job.name} {job.id}: {error.message}");
+        }
+    }
+}
+
+# --- The table ---
+
+enum Jobs {
+    Table,
+    Id,
+    Name,
+    Data,
+    Tries,
+    RunAt,
+    CreatedAt,
+    Error,
+    FailedAt
+}
+
+# For the `up` of a migration.
+export async function create_jobs_table(m: SchemaManager) -> null {
+    await m.create_table(
+        TableSchema::create()
+            .table(Jobs::Table)
+            .col(ColumnDef::new(Jobs::Id).big_integer().not_null().auto_increment().primary_key())
+            .col(ColumnDef::new(Jobs::Name).string_len(200).not_null())
+            .col(ColumnDef::new(Jobs::Data).text().not_null())
+            .col(ColumnDef::new(Jobs::Tries).integer().not_null())
+            .col(ColumnDef::new(Jobs::RunAt).timestamp_with_time_zone().not_null())
+            .col(ColumnDef::new(Jobs::CreatedAt).timestamp_with_time_zone().not_null())
+            .col(ColumnDef::new(Jobs::Error).text().not_null())
+            .col(ColumnDef::new(Jobs::FailedAt).timestamp_with_time_zone())
+    );
+    await m.create_index(Index::create().name("idx_jobs_run_at").table(Jobs::Table).col(Jobs::RunAt));
+}
+
+# For the `down` of a migration.
+export async function drop_jobs_table(m: SchemaManager) -> null {
+    await m.drop_table(TableSchema::drop().table(Jobs::Table));
+}
