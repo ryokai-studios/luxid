@@ -1,4 +1,4 @@
-grab { get, post, problems, redirect, Route, Request, Response, limit } from "luxid";
+grab { email, get, min, post, problems, required, redirect, Route, Request, Response, limit } from "luxid";
 grab { form_page } from "../pages";
 grab { hash_password, check_password } from "std::crypto";
 grab { prepare, bind_string, step, column_i64, column_string, finalize } from "std::db";
@@ -47,9 +47,9 @@ function sign_in(database: i64, request: Request) -> Response {
 function sign_up(database: i64, request: Request) -> Response {
     let data: SignUp = request.read_form();
     let wrong = data.problems({
-        "email": [Email, Max(200)],
-        "name": [Required, Max(100)],
-        "password": [Min(12), Max(200)]
+        email: email().max(200),
+        name: required().max(100),
+        password: min(12).max(200)
     });
     if (len(wrong) > 0) return sign_up_page("The " + wrong[0].message).with_status(422);
 

@@ -1,4 +1,4 @@
-grab { get, post, delete, json, empty, fail, validate, Route, Request, Response } from "luxid";
+grab { get, post, delete, json, empty, fail, required, validate, Route, Request, Response } from "luxid";
 grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
 grab { parse_i64 } from "std::text";
 
@@ -29,7 +29,7 @@ function index(database: i64) -> Response {
 
 function create(database: i64, request: Request) -> Response {
     let data: NewNote = request.read_json();
-    let validated = data.validate({ "title": [Required, Max(200)] });
+    let validated = data.validate({ title: required().max(200) });
 
     let query = prepare(database, "insert into notes (title) values (?) returning id");
     bind_string(query, 1, validated.title);
