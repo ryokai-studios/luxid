@@ -30,20 +30,20 @@ export struct Problem {
     message: string
 }
 
-# Checks the fields of a struct: `form.validate({ "name": [Required, Max(100)] })`. If one
+# Checks the fields of a struct: `data.validate({ "name": [Required, Max(100)] })`. If one
 # breaks a rule, the client gets a 422 that says which, and the handler ends.
-export function validate<T>(form: T, rules: map<string, list<Rule>>) -> null {
-    let found = form.problems(rules);
+export function validate<T>(data: T, rules: map<string, list<Rule>>) -> null {
+    let found = data.problems(rules);
     if (len(found) > 0) panic(INVALID + serialize(found));
 }
 
 # The same for handlers that answer themselves, as with a page: the first problem of each field,
 # in the order of the struct, or an empty list.
-export function problems<T>(form: T, rules: map<string, list<Rule>>) -> list<Problem> {
+export function problems<T>(data: T, rules: map<string, list<Rule>>) -> list<Problem> {
     let fields = fields_of<T>();
     for (name, wanted in rules) for (rule in wanted) check_rule(name_of<T>(), fields, name, rule);
 
-    let values = parse_or_panic(serialize(form));
+    let values = parse_or_panic(serialize(data));
     let mut found: list<Problem> = [];
     for (field in fields) {
         if (!contains(rules, field.name)) skip;

@@ -93,9 +93,9 @@ export function routes() -> list<Route> {
 | `request.header("accept", "")` | a header, by its name in lower case |
 | `request.cookie("theme", "light")` | a cookie |
 | `request.session("user", "")` | a value in the [session](#sessions) |
-| `let user: User = request.read_json();` | the JSON in the body as a `User` |
-| `let form: SignUp = request.read_form();` | the form in the body as a `SignUp` |
-| `let search: Search = request.read_query();` | everything after the `?` as a `Search` |
+| `let data: User = request.read_json();` | the JSON in the body as a `User` |
+| `let data: SignUp = request.read_form();` | the form in the body as a `SignUp` |
+| `let data: Search = request.read_query();` | everything after the `?` as a `Search` |
 | `request.read_text()` | an `Outcome` with the body as text |
 | `request.method`, `path`, `body`, `peer` | as they came |
 
@@ -109,9 +109,9 @@ struct NewUser {
 }
 
 function create(request: Request) -> Response {
-    let user: NewUser = request.read_json();
+    let data: NewUser = request.read_json();
 
-    return json(user).with_status(201);
+    return json(data).with_status(201);
 }
 ```
 
@@ -133,7 +133,7 @@ struct SignUp {
 }
 
 function sign_up(request: Request) -> Response {
-    let form: SignUp = request.read_form();
+    let data: SignUp = request.read_form();
 
     return redirect("/welcome");
 }
@@ -151,7 +151,7 @@ With `<form method="post" enctype="multipart/form-data">`, a form can bring file
 
 ```xenith
 function add_photo(request: Request) -> Response {
-    let form: NewPhoto = request.read_form();
+    let data: NewPhoto = request.read_form();
     let photo = request.upload("photo");
     let name = photo.save_in("photos");
 
@@ -183,8 +183,8 @@ struct NewAccount {
 }
 
 function register(request: Request) -> Response {
-    let form: NewAccount = request.read_json();
-    form.validate({
+    let data: NewAccount = request.read_json();
+    data.validate({
         "name": [Required, Max(100)],
         "email": [Email, Max(200)],
         "password": [Min(10), Max(200)]
@@ -229,7 +229,7 @@ function is_color(text: string) -> string {
 ```
 
 - To use rules twice, keep them: `const PASSWORD: list<Rule> = [Min(10), Max(200)];`.
-- `form.problems({ ... })` gives the problems as a list instead, for a handler that answers with
+- `data.problems({ ... })` gives the problems as a list instead, for a handler that answers with
   a page. `fail_with(422, problems)` is the answer that `validate` gives.
 - A struct inside another has its own rules: `order.address.validate({ ... })`.
 - A field that is missing or has the wrong type is found before the rules, by `read_json`. That

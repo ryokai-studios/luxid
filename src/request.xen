@@ -129,7 +129,7 @@ export function read_text(request: Request) -> Outcome<string, TextError> {
     return from_bytes(request.body);
 }
 
-# Makes a value from the JSON in the body: `let user: User = request.read_json();`. If it
+# Makes a value from the JSON in the body: `let data: User = request.read_json();`. If it
 # doesn't fit, the client gets a 422 that says why, unless the handler catches the error.
 export function read_json<T>(request: Request) -> T {
     let text = match from_bytes(request.body) {
@@ -144,7 +144,7 @@ export function read_json<T>(request: Request) -> T {
     }
 }
 
-# Makes a struct from the form in the body: `let form: SignUp = request.read_form();`. Texts
+# Makes a struct from the form in the body: `let data: SignUp = request.read_form();`. Texts
 # become the types of its fields. What doesn't fit is a 422, as for `read_json`.
 export function read_form<T>(request: Request) -> T {
     let kind = request.header("content-type", FORM);
@@ -161,7 +161,7 @@ export function read_form<T>(request: Request) -> T {
 }
 
 # The same for what is after the `?` in the address:
-# `let search: Search = request.read_query();`.
+# `let data: Search = request.read_query();`.
 export function read_query<T>(request: Request) -> T {
     return fields_to<T>(request.raw_query);
 }
