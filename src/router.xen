@@ -44,6 +44,46 @@ export function delete(pattern: string, handler: fn(Request) -> Response) -> Rou
     return route("DELETE", pattern, handler);
 }
 
+# Makes routes whose handlers get something first, such as the database:
+#
+#     let on = controller(db);
+#     return [on.get("/", index), on.post("/", create)];
+#
+# `index` is then a `function index(db: Database, request: Request) -> Response`.
+export struct Controller<S> {
+    state: S
+}
+
+export function controller<S>(state: S) -> Controller<S> {
+    return Controller<S> { state: state };
+}
+
+export function Controller::route<S>(on: Controller<S>, method: string, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    let state = on.state;
+
+    return route(method, pattern, fn(request: Request) -> Response => handler(state, request));
+}
+
+export function Controller::get<S>(on: Controller<S>, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    return on.route("GET", pattern, handler);
+}
+
+export function Controller::post<S>(on: Controller<S>, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    return on.route("POST", pattern, handler);
+}
+
+export function Controller::put<S>(on: Controller<S>, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    return on.route("PUT", pattern, handler);
+}
+
+export function Controller::patch<S>(on: Controller<S>, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    return on.route("PATCH", pattern, handler);
+}
+
+export function Controller::delete<S>(on: Controller<S>, pattern: string, handler: fn(S, Request) -> Response) -> Route {
+    return on.route("DELETE", pattern, handler);
+}
+
 # Puts a middleware around one route, inside those that it has already.
 export function with(route: Route, middleware: fn(Request) -> Response) -> Route {
     let mut changed = route;
