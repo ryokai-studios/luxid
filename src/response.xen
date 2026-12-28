@@ -52,7 +52,7 @@ export function json<T>(value: T) -> Response {
     return Response {
         status: 200,
         headers: [("Content-Type", "application/json")],
-        body: bytes(json_encode(value))
+        body: bytes(serialize(value))
     };
 }
 

@@ -123,7 +123,7 @@ export function read_text(request: Request) -> Outcome<string, TextError> {
     return from_bytes(request.body);
 }
 
-# Makes a value of the wanted type from the JSON in the body: `read_json<User>()`. If that
+# Makes a value from the JSON in the body: `let user: User = request.read_json();`. If it
 # doesn't fit, the client gets a 422 that says why, unless the handler catches the error.
 export function read_json<T>(request: Request) -> T {
     let text = match from_bytes(request.body) {
@@ -132,14 +132,14 @@ export function read_json<T>(request: Request) -> T {
     };
 
     try {
-        return json_decode<T>(text);
+        return deserialize(text);
     } catch (error) {
         panic(BAD_BODY + error.message);
     }
 }
 
-# Makes a struct from the form in the body: `read_form<SignUp>()`. Texts become the types of
-# its fields. What doesn't fit is a 422, as for `read_json`.
+# Makes a struct from the form in the body: `let form: SignUp = request.read_form();`. Texts
+# become the types of its fields. What doesn't fit is a 422, as for `read_json`.
 export function read_form<T>(request: Request) -> T {
     let kind = request.header("content-type", FORM);
     let name = lower(trim(split(kind, ";")[0]));
@@ -154,14 +154,15 @@ export function read_form<T>(request: Request) -> T {
     return fields_to<T>(text);
 }
 
-# The same for what is after the `?` in the address: `read_query<Search>()`.
+# The same for what is after the `?` in the address:
+# `let search: Search = request.read_query();`.
 export function read_query<T>(request: Request) -> T {
     return fields_to<T>(request.raw_query);
 }
 
 function fields_to<T>(text: string) -> T {
     try {
-        return fields_decode<T>(parse_fields(text));
+        return fields_decode(parse_fields(text));
     } catch (error) {
         panic(BAD_BODY + error.message);
     }
@@ -169,7 +170,7 @@ function fields_to<T>(text: string) -> T {
 
 function decode_fields<T>(fields: map<string, list<string>>) -> T {
     try {
-        return fields_decode<T>(fields);
+        return fields_decode(fields);
     } catch (error) {
         panic(BAD_BODY + error.message);
     }

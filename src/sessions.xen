@@ -90,7 +90,7 @@ function signature(key: bytes, name: string, text: string) -> bytes {
 }
 
 function write_session(key: bytes, name: string, kept: Kept) -> string {
-    let text = to_base64url(bytes(json_encode(kept)));
+    let text = to_base64url(bytes(serialize(kept)));
 
     return text + "." + to_base64url(signature(key, name, text));
 }
@@ -123,7 +123,7 @@ function read_session(key: bytes, name: string, sent: string) -> Kept {
     };
 
     try {
-        let kept = json_decode<Kept>(text);
+        let kept: Kept = deserialize(text);
         if (kept.until > unix_seconds()) return kept;
     } catch (error) {
         # Signed with the same secret, but by another version of the site.
