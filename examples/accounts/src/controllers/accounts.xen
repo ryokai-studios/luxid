@@ -1,4 +1,4 @@
-grab { get, post, redirect, Route, Request, Response } from "luxid";
+grab { get, post, redirect, Route, Request, Response, limit } from "luxid";
 grab { form_page } from "../pages";
 grab { hash_password, check_password } from "std::crypto";
 grab { prepare, bind_string, step, column_i64, column_string, finalize } from "std::db";
@@ -27,7 +27,7 @@ struct Account {
 export function routes(database: i64) -> list<Route> {
     return [
         get("/sign-in", fn(request: Request) -> Response => sign_in_page("")),
-        post("/sign-in", fn(request: Request) -> Response => sign_in(database, request)),
+        post("/sign-in", fn(request: Request) -> Response => sign_in(database, request)).with(limit({ requests: 5, seconds: 60 })),
         get("/sign-up", fn(request: Request) -> Response => sign_up_page("")),
         post("/sign-up", fn(request: Request) -> Response => sign_up(database, request)),
         post("/sign-out", fn(request: Request) -> Response => redirect("/").without_session())
