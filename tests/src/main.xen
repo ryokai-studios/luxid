@@ -786,6 +786,16 @@ function repeated(part: string, doublings: i32) -> string {
     return all;
 }
 
+function show_headers(request: Request) -> Response {
+    let names = ["host", "x-name", "x-empty", "cookie"];
+
+    return text(join(names.map(fn(name: string) -> string => request.header(name, "missing")), "|"));
+}
+
+function body_after(answer: string) -> string {
+    return split(answer, "\r\n\r\n")[1];
+}
+
 function requests_are_read(address: string) -> null {
     let host = "Host: a\r\n";
     let last = "Connection: close\r\n\r\n";
@@ -796,6 +806,12 @@ function requests_are_read(address: string) -> null {
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhome"
     );
     check_true("in pieces", ends_with(talk(address, ["PO", "ST /echo HT", "TP/1.1\r\nHost: a\r\nContent-Le", "ngth: 5\r\nConnection: close\r", "\n\r", "\nhe", "llo"]), "POST hello"));
+
+    check(
+        "headers",
+        body_after(talk(address, ["GET /headers HTTP/1.1\r\nHOST: a\r\nX-Name:  Adwoa Ɛsi \t\r\nx-empty:\r\nx-name: Kofi: 2\r\nCookie: a=1\r\ncookie: b=2\r\n" + last])),
+        "a|Adwoa Ɛsi, Kofi: 2||a=1; b=2"
+    );
 
     let two = talk(address, ["GET / HTTP/1.1\r\n" + host + "\r\nGET /head HTTP/1.1\r\n" + host + last]);
     check_true("two at once", len(split(two, "HTTP/1.1 ")) == 3);
@@ -910,6 +926,7 @@ async function main() -> i32 {
         .add(get("/", named("home")))
         .add(get("/head", named("head")))
         .add(post("/echo", echo_back))
+        .add(get("/headers", show_headers))
         .add(get("/slow", slow))
         .add(get("/crash", crash))
         .nest("/assets", files("public", {}));

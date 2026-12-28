@@ -1,20 +1,23 @@
 grab { slice, parse_i64 } from "std::text";
 grab { byte_array } from "std::random";
 
-# Whether this can be a method, or the name of a header or a cookie.
-export function is_token(text: string) -> bool {
-    let data = bytes(text);
-
-    for (i in range(0, len(data))) {
+# Where the token that starts at `start` ends.
+export function token_end(data: bytes, start: i32) -> i32 {
+    for (i in range(start, len(data))) {
         let byte = data[i];
-        let letter = byte >= 65 && byte <= 90 || byte >= 94 && byte <= 122;
-        let digit = byte >= 48 && byte <= 57;
-        let sign = byte == 33 || byte >= 35 && byte <= 39 || byte == 42 || byte == 43 || byte == 45 || byte == 46 || byte == 124 || byte == 126;
+        if (byte >= 94 && byte <= 122 || byte >= 65 && byte <= 90 || byte == 45) skip;
 
-        if (!letter && !digit && !sign) return false;
+        let digit = byte >= 48 && byte <= 57;
+        let sign = byte == 33 || byte >= 35 && byte <= 39 || byte == 42 || byte == 43 || byte == 46 || byte == 124 || byte == 126;
+        if (!digit && !sign) return i;
     }
 
-    return len(text) > 0;
+    return len(data);
+}
+
+# Whether this can be a method, or the name of a header or a cookie.
+export function is_token(text: string) -> bool {
+    return len(text) > 0 && token_end(bytes(text), 0) == len(text);
 }
 
 const HEX: string = "0123456789abcdef";
