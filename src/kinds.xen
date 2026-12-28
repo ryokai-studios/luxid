@@ -1,0 +1,66 @@
+grab { split, lower, starts_with } from "std::text";
+
+# What a file is, by its ending.
+const KINDS: map<string, string> = {
+    "avif": "image/avif",
+    "bmp": "image/bmp",
+    "css": "text/css; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "gif": "image/gif",
+    "htm": "text/html; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "ico": "image/x-icon",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "js": "text/javascript; charset=utf-8",
+    "json": "application/json",
+    "map": "application/json",
+    "md": "text/markdown; charset=utf-8",
+    "mjs": "text/javascript; charset=utf-8",
+    "mp3": "audio/mpeg",
+    "mp4": "video/mp4",
+    "ogg": "audio/ogg",
+    "otf": "font/otf",
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "ttf": "font/ttf",
+    "txt": "text/plain; charset=utf-8",
+    "wasm": "application/wasm",
+    "wav": "audio/wav",
+    "webm": "video/webm",
+    "webmanifest": "application/manifest+json",
+    "webp": "image/webp",
+    "woff": "font/woff",
+    "woff2": "font/woff2",
+    "xml": "application/xml",
+    "zip": "application/zip"
+};
+
+# What a file is, by its name.
+export function kind_of(path: string) -> string {
+    let parts = split(path, ".");
+    let ending = lower(parts[len(parts) - 1]);
+
+    return contains(KINDS, ending) ? KINDS[ending] : "application/octet-stream";
+}
+
+# Those that a browser may run as a part of the site.
+const ACTIVE: list<string> = ["htm", "html", "js", "mjs", "svg", "xml", "wasm", "webmanifest", "map"];
+
+# The ending of a file from a stranger, with its dot, if it is safe to have in a folder that
+# the site serves, or nothing.
+export function safe_ending(name: string) -> string {
+    let parts = split(name, ".");
+    let ending = lower(parts[len(parts) - 1]);
+    if (len(parts) < 2 || !contains(KINDS, ending) || contains(ACTIVE, ending)) return "";
+
+    return "." + ending;
+}
+
+# Whether this kind gets much smaller when it is compressed. Pictures and films are already.
+export function shrinks(kind: string) -> bool {
+    let name = lower(split(kind, ";")[0]);
+
+    return starts_with(name, "text/") && name != "text/event-stream" || contains(["application/json", "application/javascript", "application/xml", "application/manifest+json", "application/wasm", "image/svg+xml", "image/bmp", "font/ttf", "font/otf"], name);
+}

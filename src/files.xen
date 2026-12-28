@@ -1,71 +1,43 @@
-grab { read_bytes, size, modified, is_file, is_dir, FsError } from "std::fs";
-grab { split, lower, trim, starts_with } from "std::text";
+grab { read_part, size, modified, is_file, is_dir, FsError } from "std::fs";
+grab { split, lower, trim, starts_with, slice } from "std::text";
 grab { Outcome } from "std::outcome";
 grab { Request, param, header } from "request";
-grab { Response, empty, fail, with_header } from "response";
+grab { Response, empty, fail, sized_stream, with_header, with_status } from "response";
 grab { Route, get } from "router";
+grab { Stream, write_bytes } from "stream";
+grab { kind_of } from "kinds";
+grab { is_number, number_of } from "words";
 
 export struct FileOptions {
     # How long browsers keep a file without asking whether it changed, in seconds.
     max_age: i64 = 0i64
 }
 
-# What a file is, by its ending.
-const KINDS: map<string, string> = {
-    "avif": "image/avif",
-    "bmp": "image/bmp",
-    "css": "text/css; charset=utf-8",
-    "csv": "text/csv; charset=utf-8",
-    "gif": "image/gif",
-    "htm": "text/html; charset=utf-8",
-    "html": "text/html; charset=utf-8",
-    "ico": "image/x-icon",
-    "jpeg": "image/jpeg",
-    "jpg": "image/jpeg",
-    "js": "text/javascript; charset=utf-8",
-    "json": "application/json",
-    "map": "application/json",
-    "md": "text/markdown; charset=utf-8",
-    "mjs": "text/javascript; charset=utf-8",
-    "mp3": "audio/mpeg",
-    "mp4": "video/mp4",
-    "ogg": "audio/ogg",
-    "otf": "font/otf",
-    "pdf": "application/pdf",
-    "png": "image/png",
-    "svg": "image/svg+xml",
-    "ttf": "font/ttf",
-    "txt": "text/plain; charset=utf-8",
-    "wasm": "application/wasm",
-    "wav": "audio/wav",
-    "webm": "video/webm",
-    "webmanifest": "application/manifest+json",
-    "webp": "image/webp",
-    "woff": "font/woff",
-    "woff2": "font/woff2",
-    "xml": "application/xml",
-    "zip": "application/zip"
-};
-
-function kind_of(path: string) -> string {
-    let parts = split(path, ".");
-    let ending = lower(parts[len(parts) - 1]);
-
-    return contains(KINDS, ending) ? KINDS[ending] : "application/octet-stream";
-}
+# Larger files are read and sent in pieces of this size.
+const PIECE: i64 = 262144i64;
 
 # One file as an answer, such as a page. A file that can't be read is an error.
 export function file(path: string) -> Response {
-    let data = match read_bytes(path) {
+    return part_of(path, 0i64, size_of(path));
+}
+
+function size_of(path: string) -> i64 {
+    return match size(path) {
+        Pass(number) => number
+        Fail(error) => unreadable_size(path, error.message)
+    };
+}
+
+function unreadable_size(path: string, problem: string) -> i64 {
+    panic("{path}: {problem}");
+
+    return 0i64;
+}
+
+function read_piece(path: string, start: i64, length: i64) -> bytes {
+    return match read_part(path, start, length) {
         Pass(data) => data
         Fail(error) => unreadable(path, error.message)
-    };
-
-    # Without `nosniff`, browsers may decide by themselves what a file is.
-    return Response {
-        status: 200,
-        headers: [("Content-Type", kind_of(path)), ("X-Content-Type-Options", "nosniff")],
-        body: data
     };
 }
 
@@ -73,6 +45,34 @@ function unreadable(path: string, problem: string) -> bytes {
     panic("{path}: {problem}");
 
     return bytes("");
+}
+
+function part_of(path: string, start: i64, length: i64) -> Response {
+    let kind = kind_of(path);
+
+    if (length > PIECE) {
+        return sized_stream(kind, length, fn(out: Stream) -> null => send_part(out, path, start, length)).with_header("X-Content-Type-Options", "nosniff");
+    }
+
+    # Without `nosniff`, browsers may decide by themselves what a file is.
+    return Response {
+        status: 200,
+        headers: [("Content-Type", kind), ("X-Content-Type-Options", "nosniff")],
+        body: read_piece(path, start, length)
+    };
+}
+
+function send_part(out: Stream, path: string, start: i64, length: i64) -> null {
+    let mut sent = 0i64;
+
+    while (sent < length) {
+        let data = read_piece(path, start + sent, length - sent < PIECE ? length - sent : PIECE);
+        # The file has become shorter, and the client will see that something is missing.
+        if (len(data) == 0) return;
+
+        out.write_bytes(data);
+        sent += i64(len(data));
+    }
 }
 
 # Answers with the files in a folder: `.nest("/assets", files("public", {}))`.
@@ -92,11 +92,43 @@ function answer_file(folder: string, options: FileOptions, request: Request) -> 
     if (!is_file(path)) return fail(404, "Not Found");
 
     # Before reading, so that a change in between can't give the new tag to the old file.
-    let tag = "\"" + number_or_zero(size(path)) + "-" + number_or_zero(modified(path)) + "\"";
-    let found = is_known(request.header("if-none-match", ""), tag) ? empty(304) : file(path);
+    let length = size_of(path);
+    let tag = "\"{length}-" + number_or_zero(modified(path)) + "\"";
     let kept = options.max_age == 0 ? "no-cache" : "max-age={options.max_age}";
+    let known = is_known(request.header("if-none-match", ""), tag);
+    let found = known ? empty(304) : answer_range(path, length, tag, request);
 
-    return found.with_header("ETag", tag).with_header("Cache-Control", kept);
+    return found
+        .with_header("ETag", tag)
+        .with_header("Cache-Control", kept)
+        .with_header("Accept-Ranges", "bytes");
+}
+
+# The whole file, or the part that the client asks for, as when someone jumps in a film.
+function answer_range(path: string, length: i64, tag: string, request: Request) -> Response {
+    let range = request.header("range", "");
+    let wants_part = starts_with(range, "bytes=") && !contains(range, ",");
+    # A client that has a part of another version needs the whole file.
+    if (!wants_part || request.header("if-range", tag) != tag) return part_of(path, 0i64, length);
+
+    let ends = split(slice(range, 6, len(range)), "-");
+    if (len(ends) != 2) return part_of(path, 0i64, length);
+
+    let first = trim(ends[0]);
+    let last = trim(ends[1]);
+    if (first == "" && last == "" || first != "" && !is_number(first) || last != "" && !is_number(last)) return part_of(path, 0i64, length);
+
+    let mut start = first == "" ? length - number_of(last) : number_of(first);
+    let mut end = first == "" || last == "" ? length - 1 : number_of(last);
+    if (first != "" && last != "" && end < start) return part_of(path, 0i64, length);
+    if (start < 0) start = 0i64;
+    if (end > length - 1) end = length - 1;
+
+    if (start > end) return fail(416, "Range Not Satisfiable").with_header("Content-Range", "bytes */{length}");
+
+    return part_of(path, start, end - start + 1)
+        .with_status(206)
+        .with_header("Content-Range", "bytes {start}-{end}/{length}");
 }
 
 function number_or_zero(found: Outcome<i64, FsError>) -> string {
