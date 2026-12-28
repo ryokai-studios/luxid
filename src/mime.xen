@@ -1,0 +1,61 @@
+grab { to_base64 } from "std::bytes";
+grab { join, replace, slice, split, upper } from "std::text";
+grab { hex_of } from "words";
+
+# Whether every character is one of ASCII that can be seen, or a space.
+export function is_plain(text: string) -> bool {
+    let data = bytes(text);
+    for (i in range(0, len(data))) if (data[i] < 32 || data[i] > 126) return false;
+
+    return true;
+}
+
+# A text for a header, which can only have ASCII: `=?utf-8?B?w6k=?=`. A word has at most 75
+# characters, so a long text becomes several.
+export function encoded_words(text: string) -> string {
+    let data = bytes(text);
+    let mut words: list<string> = [];
+    let mut start = 0;
+
+    while (start < len(data)) {
+        let mut end = start + 42 < len(data) ? start + 42 : len(data);
+        # Not in the middle of a character, whose bytes after the first are from 128 to 191.
+        while (end < len(data) && data[end] >= 128 && data[end] < 192) end -= 1;
+        words = words.append("=?utf-8?B?" + to_base64(bytes(slice(text, start, end))) + "?=");
+        start = end;
+    }
+
+    return join(words, "\r\n ");
+}
+
+# A text for a body, as "quoted-printable": lines of at most 76 characters of ASCII, where
+# `=C3` stands for a byte.
+export function encoded_text(text: string) -> string {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n");
+
+    return join(lines.map(encoded_line), "\r\n");
+}
+
+function encoded_line(line: string) -> string {
+    let data = bytes(line);
+    let last = len(data) - 1;
+    let mut parts: list<string> = [];
+    let mut width = 0;
+
+    for (i in range(0, len(data))) {
+        let byte = data[i];
+        # A space at the end would get lost, and a dot at the start could end the mail.
+        let is_kept = byte > 32 && byte < 127 && byte != 61 && !(byte == 46 && width == 0) || byte == 32 && i < last;
+        let part = is_kept ? slice(line, i, i + 1) : "=" + upper(hex_of(byte / 16) + hex_of(byte - byte / 16 * 16));
+
+        # One place stays free for the `=` that says that the line goes on.
+        if (width + len(part) > 75) {
+            parts = parts.append("=\r\n");
+            width = 0;
+        }
+        parts = parts.append(part == "." && width == 0 ? "=2E" : part);
+        width += len(part);
+    }
+
+    return join(parts, "");
+}
