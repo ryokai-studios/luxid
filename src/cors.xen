@@ -1,0 +1,75 @@
+grab { split, join, lower } from "std::text";
+grab { Request, next, header } from "request";
+grab { Response, empty, fail, with_header } from "response";
+
+# Which pages of other sites may call this one from a browser, and how.
+export struct CorsOptions {
+    # As browsers write them: `https://app.example.com`, or `http://localhost:3000`. Only `*`
+    # is every site.
+    origins: list<string>,
+    # Whether they may send cookies.
+    credentials: bool = false,
+    methods: list<string> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    # The headers that they may send.
+    headers: list<string> = ["Content-Type", "Authorization"],
+    # The headers of an answer that they may read, beside the usual ones.
+    exposed: list<string> = [],
+    # How long a browser remembers what is allowed, in seconds.
+    max_age: i64 = 600i64
+}
+
+# A middleware that lets pages of other sites use this one. Make it the first of the site:
+# before it sends some requests, a browser asks whether it may, without cookies or a token.
+export function cors(options: CorsOptions) -> fn(Request) -> Response {
+    if (len(options.origins) == 0) panic("cors needs at least one origin");
+    for (origin in options.origins) check_origin(origin);
+
+    let anyone = contains(options.origins, "*");
+    if (anyone && len(options.origins) > 1) panic("cors has * and other origins: * is all of them");
+    if (anyone && options.credentials) panic("cors can't have credentials for *: name the origins");
+    if (options.max_age < 0) panic("cors has a max_age below zero");
+
+    return fn(request: Request) -> Response => with_cors(options, anyone, request);
+}
+
+# An origin that no browser would send never fits, so it is a mistake.
+function check_origin(origin: string) -> null {
+    if (origin == "*") return;
+
+    let parts = split(origin, "://");
+    if (len(parts) != 2 || parts[0] == "" || parts[1] == "" || contains(parts[1], "/")) {
+        panic("the origin {origin} has to be like https://example.com, with nothing after the host");
+    }
+    if (contains(origin, "*")) panic("the origin {origin} can't have a * in it");
+    if (origin != lower(origin)) panic("the origin {origin} has to be in lower case");
+}
+
+function with_cors(options: CorsOptions, anyone: bool, request: Request) -> Response {
+    let origin = request.header("origin", "");
+    let allowed = origin != "" && (anyone || contains(options.origins, origin));
+    let asks = request.method == "OPTIONS" && origin != "" && request.header("access-control-request-method", "") != "";
+
+    let mut response = empty(204);
+    if (!asks) {
+        response = request.next();
+    } else if (!allowed) {
+        response = fail(403, "this origin is not allowed");
+    }
+
+    # Caches must not give one site the answer for another.
+    if (!anyone) response = response.with_header("Vary", "Origin");
+    if (!allowed) return response;
+
+    response = response.with_header("Access-Control-Allow-Origin", anyone ? "*" : origin);
+    if (options.credentials) response = response.with_header("Access-Control-Allow-Credentials", "true");
+
+    if (asks) {
+        return response
+            .with_header("Access-Control-Allow-Methods", join(options.methods, ", "))
+            .with_header("Access-Control-Allow-Headers", join(options.headers, ", "))
+            .with_header("Access-Control-Max-Age", "{options.max_age}");
+    }
+    if (len(options.exposed) > 0) return response.with_header("Access-Control-Expose-Headers", join(options.exposed, ", "));
+
+    return response;
+}
