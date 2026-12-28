@@ -1,6 +1,6 @@
 grab { from_bytes, TextError } from "std::text";
 grab { Outcome } from "std::outcome";
-grab { write_stderr_line } from "std::io";
+grab { write_log } from "work";
 grab { Response, fail, fail_with, sign_in_first } from "response";
 grab { INVALID, Problem } from "validation";
 grab { parse_url_query, parse_fields, position_in } from "url";
@@ -42,7 +42,9 @@ export struct Request {
     position: i32,
     # What `sessions` found in the cookie; see `session`.
     has_session: bool = false,
-    session_values: map<string, string> = {}
+    session_values: map<string, string> = {},
+    # The log of the server; see `write_log`.
+    log: list<string> = []
 }
 
 # Goes on to the next middleware, or to the handler. An error there is an answer too, 500,
@@ -68,7 +70,7 @@ export function next(request: Request) -> Response {
 
             return fail_with(422, problems);
         }
-        write_stderr_line("{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
+        write_log(request.log, "{request.method} {request.path}: {error.message} ({error.file}:{error.line})");
     }
 
     return fail(500, "Internal Server Error");

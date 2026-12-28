@@ -6,7 +6,7 @@ grab { write_stderr_line } from "std::io";
 grab { Router, Site, prepare_site, answer_with } from "router";
 grab { fail } from "response";
 grab { read_request, write_response, write_upgrade, reason_of } from "http";
-grab { Work, Line, new_work, new_line, finish } from "work";
+grab { Work, Line, new_work, new_line, finish, flush_log } from "work";
 
 export struct Options {
     # Processes that share the work, each on a processor core of its own.
@@ -89,6 +89,8 @@ function stop(server: Server, work: Work) -> null {
 
     let deadline = monotonic_millis() + server.options.stop_ms;
     while (work.busy[0] > 0 && monotonic_millis() < deadline) sleep_millis(10i64);
+
+    flush_log(work.log);
 }
 
 function accept_all(server: Server, site: Site, work: Work) -> null {

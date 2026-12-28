@@ -1,18 +1,55 @@
+grab { spawn } from "std::task";
+grab { write_stderr_line } from "std::io";
+
+# So many bytes of log are written at once, and not kept until the others had their turn.
+const MOST_LOG: i32 = 8192;
+
 # What a server is doing, which its connections share.
 export struct Work {
     # How many requests are being answered.
     busy: list<i32>,
     stopping: list<bool>,
     # How to end each open WebSocket, by its connection.
-    closers: map<string, fn() -> null>
+    closers: map<string, fn() -> null>,
+    # The lines of the log that aren't written yet.
+    log: list<string>
 }
 
 export function new_work() -> Work {
     return Work {
         busy: [0],
         stopping: [false],
-        closers: {}
+        closers: {},
+        log: [""]
     };
+}
+
+# Writes a line to the log of a server. The lines of all requests that are answered in one go
+# are written together, right after. Without a server, as in tests, `log` is empty.
+export function write_log(log: list<string>, line: string) -> null {
+    if (len(log) == 0) {
+        write_stderr_line(line);
+        return;
+    }
+
+    let mut kept = log;
+    let is_first = len(kept[0]) == 0;
+    kept[0] = is_first ? line : kept[0] + "\n" + line;
+
+    if (len(kept[0]) > MOST_LOG) {
+        flush_log(log);
+    } else if (is_first) {
+        spawn(fn() -> null => flush_log(log));
+    }
+}
+
+export function flush_log(log: list<string>) -> null {
+    if (len(log[0]) == 0) return;
+
+    let mut kept = log;
+    let lines = kept[0];
+    kept[0] = "";
+    write_stderr_line(lines);
 }
 
 # One connection of a server.

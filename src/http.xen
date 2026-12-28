@@ -339,7 +339,8 @@ export function read_request(line: Line, start: bytes, body_limit: i32, request_
             peer: line.peer,
             values: {},
             chain: [],
-            position: 0
+            position: 0,
+            log: line.work.log
         },
         keep: modern ? !contains(wish, "close") : contains(wish, "keep-alive"),
         modern: modern,

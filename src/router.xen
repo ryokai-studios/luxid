@@ -2,7 +2,7 @@ grab { split, starts_with, ends_with, slice, join } from "std::text";
 grab { Request, next } from "request";
 grab { Response, fail, with_header } from "response";
 grab { decode_url } from "url";
-grab { write_stderr_line } from "std::io";
+grab { write_log } from "work";
 
 export struct Route {
     method: string,
@@ -314,7 +314,7 @@ function run_chain(request: Request, chain: list<fn(Request) -> Response>, param
     if (!response.session_ends && len(response.session_changes) == 0) return response;
 
     # Nobody would keep it, and the site would seem to forget everyone who signs in.
-    write_stderr_line("{request.method} {request.path}: the site has no sessions: add `.layer(sessions(secret, {{}}))`");
+    write_log(request.log, "{request.method} {request.path}: the site has no sessions: add `.layer(sessions(secret, {{}}))`");
 
     return fail(500, "Internal Server Error");
 }
