@@ -1,7 +1,6 @@
 grab { split, slice, trim, join, starts_with } from "std::text";
 grab { monotonic_millis } from "std::time";
-grab { to_base64url } from "std::bytes";
-grab { sha256 } from "std::crypto";
+grab { get, replace, serial } from "std::shared";
 grab { Request, next, header } from "request";
 grab { Response, fail, with_header } from "response";
 grab { position_in } from "url";
@@ -16,7 +15,7 @@ export struct Limit {
     proxies: i32 = 0
 }
 
-# A middleware that answers 429 to an address that asks too often:
+# A middleware that answers 429 to an address that asks too often, whichever worker it meets:
 # `post("/sign-in", sign_in).with(limit({ requests: 5, seconds: 60 }))`.
 export function limit(options: Limit) -> fn(Request) -> Response {
     return limit_by(options, fn(request: Request) -> string => request.client_address(options.proxies));
@@ -28,40 +27,36 @@ export function limit_by(options: Limit, who: fn(Request) -> string) -> fn(Reque
     if (options.requests < 1 || options.seconds < 1) panic("a limit needs at least one request and one second");
     if (options.proxies < 0) panic("a limit has proxies below zero");
 
-    # When each one may ask as if for the first time, in milliseconds. A request moves that on
-    # by its share of the time.
-    let free: map<string, i64> = {};
-    let next_cleanup = [1000];
+    # Each limit counts for itself. All workers make the same ones, so they agree on the number.
+    let number = serial();
 
     return fn(request: Request) -> Response {
         let name = who(request);
         if (name == "") return request.next();
 
-        let wait = wait_for(options, free, next_cleanup, len(name) > 64 ? to_base64url(sha256(bytes(name))) : name);
+        let wait = wait_for(options, "luxid limit {number} {name}");
         if (wait == 0) return request.next();
 
         return fail(429, "too many requests").with_header("Retry-After", "{(wait + 999) / 1000}");
     };
 }
 
-# Counts a request, or tells how many milliseconds are left until there can be one.
-function wait_for(options: Limit, free: map<string, i64>, next_cleanup: list<i32>, name: string) -> i64 {
-    let now = monotonic_millis();
+# Counts a request, or tells how many milliseconds are left until there can be one. All workers
+# share a number for each name: when it may ask as if for the first time. A request moves that
+# on by its share of the time.
+function wait_for(options: Limit, name: string) -> i64 {
     let whole = options.seconds * 1000;
     let mut share = whole / i64(options.requests);
     if (share < 1) share = 1i64;
 
-    let from = contains(free, name) && free[name] > now ? free[name] : now;
-    if (from + share - now > whole) return from + share - now - whole;
+    while (true) {
+        let now = monotonic_millis();
+        let known = get(name);
+        let free = (known > now ? known : now) + share;
+        if (free - now > whole) return free - now - whole;
 
-    let mut times = free;
-    times[name] = from + share;
-
-    if (len(free) > next_cleanup[0]) {
-        for (known, time in free) if (time <= now) remove(times, known);
-
-        let mut cleanup = next_cleanup;
-        cleanup[0] = len(free) * 2 > 1000 ? len(free) * 2 : 1000;
+        # Another worker may have counted one in the meantime. Then this one looks again.
+        if (replace(name, known, free, free - now)) return 0i64;
     }
 
     return 0i64;
