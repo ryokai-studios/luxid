@@ -17,3 +17,4 @@ grab { uploads, upload } from "request";
 grab { Limit, limit, limit_by, client_address } from "limits";
 grab { compress } from "compress";
 grab { Socket, SocketOptions, Message, websocket, send, send_bytes, receive, receive_text, is_open, close } from "websocket";
+grab { Room, Rooms, room, rooms, room_for, join, leave } from "rooms";

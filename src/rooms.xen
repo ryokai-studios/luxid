@@ -1,0 +1,135 @@
+grab { publish, position, next } from "std::shared";
+grab { join as join_bytes, from_list, slice as cut } from "std::bytes";
+grab { from_bytes } from "std::text";
+grab { spawn } from "std::task";
+grab { sleep_millis } from "std::time";
+grab { write_stderr_line } from "std::io";
+grab { Socket, send as send_text, send_bytes as send_data, is_open } from "websocket";
+
+# Rooms for WebSockets, in which people of all workers meet. Each worker keeps its own sockets
+# and hears the messages of every one.
+export struct Rooms {
+    # The sockets by the name of their room, and by their connection.
+    people: map<string, map<string, Socket>>,
+    # One item: whether a task hears the messages.
+    hears: list<bool>
+}
+
+export struct Room {
+    rooms: Rooms,
+    name: string
+}
+
+const CHANNEL: string = "luxid rooms";
+const TEXT: i32 = 1;
+const BINARY: i32 = 2;
+
+# For rooms that come and go, such as one for each document: `all.room_for(id).join(socket)`.
+export function rooms() -> Rooms {
+    return Rooms {
+        people: {},
+        hears: [false]
+    };
+}
+
+export function room_for(rooms: Rooms, name: string) -> Room {
+    return Room {
+        rooms: rooms,
+        name: name
+    };
+}
+
+# One room. The same name is the same room, in every worker.
+export function room(name: string) -> Room {
+    return rooms().room_for(name);
+}
+
+# From now on, the socket gets what is sent to the room. It leaves by itself when it closes.
+export function join(room: Room, socket: Socket) -> null {
+    let rooms = room.rooms;
+    let mut people = rooms.people;
+    let nobody: map<string, Socket> = {};
+    if (!contains(people, room.name)) people[room.name] = nobody;
+
+    let mut here = people[room.name];
+    here["{socket.line.connection}"] = socket;
+    if (rooms.hears[0]) return;
+
+    let mut hears = rooms.hears;
+    hears[0] = true;
+    let start = position();
+    spawn(fn() -> null => hear(rooms, start));
+}
+
+export function leave(room: Room, socket: Socket) -> null {
+    let mut people = room.rooms.people;
+    if (!contains(people, room.name)) return;
+
+    let mut here = people[room.name];
+    remove(here, "{socket.line.connection}");
+    if (len(here) == 0) remove(people, room.name);
+}
+
+# Sends a text to everyone in the room, in all workers. All of them get the messages in the same
+# order, also those who send.
+export function send(room: Room, text: string) -> null {
+    announce(room, TEXT, bytes(text));
+}
+
+export function send_bytes(room: Room, data: bytes) -> null {
+    announce(room, BINARY, data);
+}
+
+# The kind, the length of the name in three bytes, the name, and the message.
+function announce(room: Room, kind: i32, data: bytes) -> null {
+    let name = bytes(room.name);
+    let size = len(name);
+    let head = from_list([kind, size / 65536, size / 256 - size / 65536 * 256, size - size / 256 * 256]);
+
+    publish(CHANNEL, join_bytes([head, name, data]));
+}
+
+function hear(rooms: Rooms, start: i64) -> null {
+    let mut at = start;
+
+    while (true) {
+        try {
+            let message = next(CHANNEL, at);
+            at = message[1];
+            deliver(rooms, message[0]);
+        } catch (error) {
+            # This worker was too slow, and goes on with what comes now.
+            write_stderr_line("luxid rooms: {error.message}");
+            sleep_millis(10i64);
+            at = position();
+        }
+    }
+}
+
+function deliver(rooms: Rooms, message: bytes) -> null {
+    let start = 4 + (message[1] * 256 + message[2]) * 256 + message[3];
+    let name = text_of(cut(message, 4, start));
+    if (!contains(rooms.people, name)) return;
+
+    let here = rooms.people[name];
+    let data = cut(message, start, len(message));
+    let text = message[0] == TEXT ? text_of(data) : "";
+    let mut gone: list<string> = [];
+
+    for (key, socket in here) {
+        let there = message[0] == TEXT ? socket.send_text(text) : socket.send_data(data);
+        if (!there) gone = append(gone, key);
+    }
+
+    let mut people = rooms.people;
+    let mut left = here;
+    for (key in gone) remove(left, key);
+    if (len(left) == 0) remove(people, name);
+}
+
+function text_of(data: bytes) -> string {
+    return match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}
