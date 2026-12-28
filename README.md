@@ -514,8 +514,9 @@ async function welcome(post: Mailer, request: Request) -> Response {
   `escape_html` for what others wrote. It goes to one person: `ama@shop.com` or
   `Ama Mensah <ama@shop.com>`. There are no attachments yet.
 - With `await`, an error in sending is an error in the handler. Without it, the client doesn't
-  wait, and an error only goes to the log. Nothing sends the mail again. Then call `wait_all()` of
-  `std::task` after `serve`, so that mails on their way still leave when the server stops.
+  wait, and an error only goes to the log. Then call `wait_all()` of `std::task` after `serve`, so
+  that mails on their way still leave when the server stops.
+- Nothing sends a mail again that didn't leave. Send it in a [job](#jobs) for that.
 - `log:` as the address prints mails in the terminal instead, while you develop. `memory:` keeps
   them, and `post.sent()` lists them in your tests.
 - The address has a password in it, so read it from the environment. Write `%40` for an `@` in the
@@ -523,6 +524,74 @@ async function welcome(post: Mailer, request: Request) -> Response {
 - Mails and passwords only travel with TLS: after `STARTTLS` for `smtp://`, on port 587, and from
   the start for `smtps://`, on port 465. Only a server on `localhost` may do without. `?tls=off`
   allows that for others, and `?ca=file.pem` trusts a certificate of your own.
+
+## Jobs
+
+A job is work for after the answer, such as sending a mail. Jobs are in your database, so they
+aren't lost when the program stops, and one that goes wrong is tried again.
+
+A job is a struct, and a function does it:
+
+```xenith
+grab { enqueue } from "luxid/jobs";
+
+export struct SendWelcome {
+    user_id: i64
+}
+
+export async function send_welcome(state: State, work: SendWelcome) -> null {
+    let found = await User::find_by_id(work.user_id).all(state.db);
+
+    for (user in found) await state.post.send(welcome_mail(user));
+}
+```
+
+A handler leaves one with `enqueue`:
+
+```xenith
+await enqueue(state.db, SendWelcome { user_id: user.id });
+```
+
+`main` starts a worker, which gives `state` to each function:
+
+```xenith
+let work = worker(db, state, {}).on(send_welcome).start();
+
+server.serve(app(state));
+await work.stop();
+await db.close();
+```
+
+This needs [xorm](https://github.com/jhayonline/xorm) and a table. Start a migration with
+`ace xorm generate create_jobs`, and give `migration/xenith.toml` Luxid as a dependency too:
+
+```xenith
+grab { create_jobs_table, drop_jobs_table } from "luxid/jobs";
+grab { SchemaManager } from "xorm/migration";
+
+export async function up(m: SchemaManager) -> null {
+    await create_jobs_table(m);
+}
+
+export async function down(m: SchemaManager) -> null {
+    await drop_jobs_table(m);
+}
+```
+
+- **A job can be done twice.** If the program dies in the middle of one, another try begins about
+  a minute later, so write jobs that may run again.
+- After an error, the next try is 10 seconds later, then 20, 40 and so on. After 10 tries, the job
+  stays in the table with its `error`, and `retry_failed(db)` lets all of those begin again.
+- `enqueue(tx, ...)` in a transaction only leaves the job if the transaction is committed.
+  `enqueue_in(db, 3600, ...)` waits for an hour first.
+- Any number of processes can work on the same table, and each job goes to one of them.
+- The name of the struct is in the table. If you change it, or take fields away or add some
+  without a default, first let the jobs that are waiting finish.
+- The options of `worker` are `at_once` (5 jobs), `tries` (10), `poll_ms` (1000) between two looks
+  at the table, and `stop_ms` (10000) for the jobs that are left when the program stops.
+- In tests, `await work.run_ready()` does everything that can begin now, without `start`.
+
+With Luxid from a folder, as above, this needs a Xenith newer than 0.8.13.
 
 ## Calls from other sites
 
@@ -668,7 +737,7 @@ Open databases after `listen`, so that each worker has its own connection.
 ## Tests
 
 `site.handle(test_request("GET", "/users/1", ""))` answers without a server. Luxid's own
-tests run with `xenith run` in [`tests`](tests).
+tests run with `ace test`.
 
 ## Limits
 
