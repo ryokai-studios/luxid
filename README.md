@@ -434,6 +434,59 @@ redirect("/").without_session()
 [`examples/accounts`](examples/accounts) has a whole site with accounts, and passwords from
 `std::crypto`. Start it with `SESSION_SECRET=$(openssl rand -hex 32) xenith run`.
 
+## Tokens
+
+Apps and other programs have no cookies, and send a token with each request. `jwt` makes and
+checks JSON Web Tokens. A token holds a struct of yours:
+
+```xenith
+grab { controller, fail, json, jwt, Jwt, Route, Request, Response } from "luxid";
+
+struct Visitor {
+    user: i64
+}
+
+function login(tokens: Jwt, request: Request) -> Response {
+    let data: Login = request.read_json();
+    if (!is_right(data)) return fail(401, "wrong email or password");
+
+    return json(SignedIn { token: tokens.sign(Visitor { user: 7 }) });
+}
+
+function show(tokens: Jwt, request: Request) -> Response {
+    let visitor: Visitor = request.claims();
+
+    return json(visitor);
+}
+
+export function routes(tokens: Jwt) -> list<Route> {
+    let on = controller(tokens);
+
+    return [
+        on.post("/login", login),
+        on.get("/me", show).with(tokens.signed_in())
+    ];
+}
+```
+
+Make `tokens` once, with a secret of at least 32 characters that isn't in your code:
+
+```xenith
+let tokens = jwt(variable("TOKEN_SECRET")[0], { max_age: 900 });    # `get` of `std::env`
+```
+
+- The client sends `Authorization: Bearer <token>`. Without a token that is right, `signed_in`
+  answers 401.
+- `tokens.read(token)` gives an `Option`, for a token that comes in another way.
+- **Nothing can end a token before `max_age` seconds**, which are an hour if you don't say. Logging
+  out only makes the client forget it, and a role in it stays until then. Keep the time short, or
+  use a random token in your database, which you can delete.
+- **Whoever has a token can read it**, so don't put secrets there.
+- Tokens are signed with HMAC-SHA256 (`HS256`), and every other way is refused. Programs that
+  check them need the same secret. Those of Google and others, signed with a key pair, can't be
+  read.
+- For links that do something else, such as a new password, take another secret.
+
 ## Calls from other sites
 
 A page on `https://app.example.com` can only use an API on another address if that allows it.
