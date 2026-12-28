@@ -3,7 +3,7 @@ grab { to_base64url, from_base64url } from "std::bytes";
 grab { from_bytes, lower, slice, split, starts_with } from "std::text";
 grab { unix_seconds } from "std::time";
 grab { fields_of, name_of } from "std::types";
-grab { Request, next, header, value, with_value, OLD_TOKEN } from "request";
+grab { Request, next, header, with_value, CLAIMS } from "request";
 grab { Response, sign_in_first } from "response";
 
 export struct JwtOptions {
@@ -32,9 +32,6 @@ const HEAD: string = "{{\"alg\":\"HS256\",\"typ\":\"JWT\"}}";
 
 # What `sign` writes itself.
 const OWN: list<string> = ["iat", "exp", "nbf"];
-
-# The name that `signed_in` leaves the claims under.
-const CLAIMS: string = "luxid.claims";
 
 # `let tokens = jwt(secret, { max_age: 900 });`
 export function jwt(secret: string, options: JwtOptions) -> Jwt {
@@ -86,18 +83,6 @@ export function Jwt::signed_in(tokens: Jwt) -> fn(Request) -> Response {
 
         return request.with_value(CLAIMS, body).next();
     };
-}
-
-# What the token of this request holds: `let visitor: Visitor = request.claims();`. The route
-# needs `signed_in`. If the token holds something else, the client gets a 401.
-export function claims<T>(request: Request) -> T {
-    if (!contains(request.values, CLAIMS)) panic("this route has no tokens: add `.with(tokens.signed_in())`");
-
-    try {
-        return deserialize(request.value(CLAIMS));
-    } catch (error) {
-        panic(OLD_TOKEN);
-    }
 }
 
 function sent_token(request: Request) -> string {

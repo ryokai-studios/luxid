@@ -2,7 +2,7 @@
 #
 #     grab { router, text, Request, Response } from "luxid";
 
-grab { Request, next, param, query, header, cookie, session, value, with_value, read_text, read_json, read_form, read_query, test_request } from "request";
+grab { Request, claims, next, param, query, header, cookie, session, value, with_value, read_text, read_json, read_form, read_query, test_request } from "request";
 grab { validate, problems, Rules, FieldRules, Problem, required, min, max, email, url, one_of, matches, same, check } from "validation";
 grab { Response, text, html, escape_html, json, empty, redirect, stream, sized_stream, fail, fail_with, with_status, with_header, body_text, body_bytes, Cookie, SameSite, with_cookie, without_cookie, forget_cookie, with_session, without_session } from "response";
 grab { Route, route, get, post, put, patch, delete, with, all_with, under } from "router";
@@ -12,7 +12,7 @@ grab { Options, Server, listen, serve } from "server";
 grab { logger } from "middleware";
 grab { files, file, FileOptions } from "files";
 grab { sessions, SessionOptions } from "sessions";
-grab { jwt, Jwt, JwtOptions, claims } from "tokens";
+grab { jwt, Jwt, JwtOptions } from "tokens";
 grab { cors, CorsOptions } from "cors";
 grab { Stream, write, write_bytes } from "stream";
 grab { Upload, save_in } from "uploads";

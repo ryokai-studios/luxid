@@ -12,7 +12,10 @@ const BAD_BODY: string = "bad body: ";
 const WRONG_KIND: string = "wrong kind of body: ";
 
 # The error of a token that is ours, but holds something else than the handler wants.
-export const OLD_TOKEN: string = "the token holds something else";
+const OLD_TOKEN: string = "the token holds something else";
+
+# The name that `signed_in` leaves the claims of a token under.
+export const CLAIMS: string = "luxid.claims";
 
 # How a browser sends a form, without files and with them.
 const FORM: string = "application/x-www-form-urlencoded";
@@ -128,6 +131,18 @@ export function with_value(request: Request, name: string, value: string) -> Req
     changed.values = values;
 
     return changed;
+}
+
+# What the token of this request holds: `let visitor: Visitor = request.claims();`. The route
+# needs `signed_in`. If the token holds something else, the client gets a 401.
+export function claims<T>(request: Request) -> T {
+    if (!contains(request.values, CLAIMS)) panic("this route has no tokens: add `.with(tokens.signed_in())`");
+
+    try {
+        return deserialize(request.value(CLAIMS));
+    } catch (error) {
+        panic(OLD_TOKEN);
+    }
 }
 
 export function read_text(request: Request) -> Outcome<string, TextError> {
