@@ -1,0 +1,157 @@
+grab { create_jobs_table, enqueue, enqueue_in, retry_failed, worker, Job, Worker } from "luxid/jobs";
+grab { check, check_true } from "checks";
+grab { Database, Transaction } from "xorm";
+grab { SchemaManager, Migration, Migrator } from "xorm/migration";
+grab { DateTime, sleep_millis } from "std::time";
+
+struct Greet {
+    name: string
+}
+
+struct Break {
+    reason: string
+}
+
+struct Wait {
+    ms: i64
+}
+
+struct Unknown {
+    id: i64
+}
+
+# What the handlers did, as one item.
+struct Notes {
+    done: list<string>
+}
+
+async function greet(notes: Notes, work: Greet) -> null {
+    let mut done = notes.done;
+    done[0] = done[0] + work.name + " ";
+}
+
+function break_down(notes: Notes, work: Break) -> null {
+    panic(work.reason);
+}
+
+async function wait_a_bit(notes: Notes, work: Wait) -> null {
+    let mut done = notes.done;
+    sleep_millis(work.ms);
+    done[0] = done[0] + "waited ";
+}
+
+async function up(m: SchemaManager) -> null {
+    await create_jobs_table(m);
+}
+
+async function start() -> tuple<Database, Notes, Worker<Notes>> {
+    let db = await Database::connect("sqlite::memory:");
+    await Migrator::up(db, [Migration { name: "jobs", up: up, down: up }], None);
+    let notes = Notes { done: [""] };
+
+    return (db, notes, worker(db, notes, { tries: 3, poll_ms: 10 }).on(greet).on(break_down).on(wait_a_bit));
+}
+
+# As if so much time went by that every job can begin.
+async function much_later(db: Database) -> null {
+    await Job::update_many().set(Job::run_at, DateTime::now().add_seconds(-1)).exec(db);
+}
+
+export async function jobs_are_done_once() -> null {
+    let started = await start();
+    let db: Database = started[0];
+    let notes: Notes = started[1];
+    let work: Worker<Notes> = started[2];
+
+    check("nothing to do", "{await work.run_ready()}", "0");
+    await enqueue(db, Greet { name: "Ama \"é\"" });
+    await enqueue(db, Greet { name: "Esi" });
+    await enqueue_in(db, 60, Greet { name: "Later" });
+    await enqueue(db, Unknown { id: 1 });
+
+    check("two are ready", "{await work.run_ready()}", "2");
+    check("both are done", notes.done[0], "Ama \"é\" Esi ");
+    check("the others are left", "{await Job::find().count(db)}", "2");
+    check("none is ready", "{await work.run_ready()}", "0");
+
+    await much_later(db);
+    check("the late one", "{await work.run_ready()} {notes.done[0]}", "1 Ama \"é\" Esi Later ");
+    let left = await Job::find().all(db);
+    check("nobody knows this one", "{len(left)} {left[0].name} {left[0].tries}", "1 Unknown 0");
+}
+
+export async function jobs_belong_to_transactions() -> null {
+    let started = await start();
+    let db: Database = started[0];
+
+    try {
+        await db.transaction(async fn(tx: Transaction) -> null {
+            await enqueue(tx, Greet { name: "Ama" });
+            panic("no");
+        });
+    } catch (error) {
+        check("the error", error.message, "no");
+    }
+    check("no job is left", "{await Job::find().count(db)}", "0");
+}
+
+export async function broken_jobs_are_tried_again() -> null {
+    let started = await start();
+    let db: Database = started[0];
+    let work: Worker<Notes> = started[2];
+    await enqueue(db, Break { reason: "no mail server" });
+
+    for (wait in [10i64, 20i64]) {
+        check("one try", "{await work.run_ready()}", "1");
+        let job = (await Job::find().all(db))[0];
+        let least = DateTime::now().add_seconds(wait - 3);
+        let most = DateTime::now().add_seconds(wait + 1);
+        check("why", "{job.error} {job.failed_at == None}", "no mail server true");
+        check("again in {wait} seconds", "{await Job::find().filter(Job::run_at.between(least, most)).count(db)}", "1");
+        await much_later(db);
+    }
+
+    check("the last try", "{await work.run_ready()}", "1");
+    await much_later(db);
+    check("nobody tries it again", "{await work.run_ready()}", "0");
+    let job = (await Job::find().all(db))[0];
+    check("it is kept", "{job.tries} {job.error} {job.failed_at != None}", "3 no mail server true");
+
+    check("let it begin again", "{await retry_failed(db)} {await work.run_ready()}", "1 1");
+
+    # The process died in every try, so nobody wrote down why.
+    await Job::update_many().set(Job::tries, 3).set(Job::error, "").exec(db);
+    await much_later(db);
+    await work.run_ready();
+    let dead = (await Job::find().all(db))[0];
+    check("it ended with its process", "{dead.error} {dead.failed_at != None}", "the program ended while it ran true");
+}
+
+export async function workers_start_and_stop() -> null {
+    let started = await start();
+    let db: Database = started[0];
+    let notes: Notes = started[1];
+    let work: Worker<Notes> = started[2];
+    work.start();
+
+    await enqueue(db, Greet { name: "Ama" });
+    for (i in range(0, 200)) if (notes.done[0] == "") sleep_millis(5);
+    check("it looks for jobs", notes.done[0], "Ama ");
+
+    await enqueue(db, Wait { ms: 100 });
+    for (i in range(0, 200)) if (work.busy[0] == 0) sleep_millis(2);
+    await work.stop();
+    check("it finishes what it began", "{notes.done[0]}{await Job::find().count(db)}", "Ama waited 0");
+
+    await enqueue(db, Greet { name: "Esi" });
+    sleep_millis(50);
+    check("and begins nothing more", notes.done[0], "Ama waited ");
+
+    let mut problem = "";
+    try {
+        work.on(greet);
+    } catch (error) {
+        problem = error.message;
+    }
+    check("one handler for a job", problem, "there are two handlers for the job `Greet`");
+}

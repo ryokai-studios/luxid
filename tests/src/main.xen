@@ -2,6 +2,7 @@ grab { router, controller, get, post, delete, under, Route, text, json, html, es
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { mails_are_kept_for_tests, mails_with_mistakes_are_refused, mails_are_sent } from "mails";
+grab { jobs_are_done_once, jobs_belong_to_transactions, broken_jobs_are_tried_again, workers_start_and_stop } from "works";
 grab { http_date } from "luxid/date";
 grab { Decimal } from "std::decimal";
 grab { args } from "std::env";
@@ -898,6 +899,12 @@ async function main() -> i32 {
     await mails_with_mistakes_are_refused();
     await mails_are_sent();
     echo("mails: ok");
+
+    await jobs_are_done_once();
+    await jobs_belong_to_transactions();
+    await broken_jobs_are_tried_again();
+    await workers_start_and_stop();
+    echo("jobs: ok");
 
     let site = router()
         .add(get("/", named("home")))

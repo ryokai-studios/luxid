@@ -5,3 +5,4 @@ edition = "2028"
 
 [dependencies]
 luxid = { path = ".." }
+xorm = { path = "../.ace/packages/xorm" }
