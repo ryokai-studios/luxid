@@ -1,3 +1,4 @@
+grab { Regex } from "std::regex";
 grab { fields_of, name_of, FieldInfo, Fields } from "std::types";
 grab { parse_or_panic, get, length_or_panic, as_string_or_panic, Value } from "std::json";
 grab { join, parse_float, slice, split, starts_with, trim } from "std::text";
@@ -12,6 +13,7 @@ enum Rule {
     Email,
     Url,
     OneOf(list<string>),
+    Matches(Regex),
     Same(string),
     Check(fn(string) -> string)
 }
@@ -53,6 +55,12 @@ export function url() -> FieldRules {
 
 export function one_of(choices: list<string>) -> FieldRules {
     return only(OneOf(choices));
+}
+
+# A pattern that the text has to match: `matches(raw("^[A-Z]{3}-\d+$"))`. Without `^` and `$` it
+# is enough that a part does.
+export function matches(pattern: string) -> FieldRules {
+    return only(Matches(Regex::new(pattern)));
 }
 
 # The same value as another field, as for a password that is typed twice.
@@ -98,6 +106,10 @@ export function FieldRules::url(rules: FieldRules) -> FieldRules {
 
 export function FieldRules::one_of(rules: FieldRules, choices: list<string>) -> FieldRules {
     return rules.and(OneOf(choices));
+}
+
+export function FieldRules::matches(rules: FieldRules, pattern: string) -> FieldRules {
+    return rules.and(Matches(Regex::new(pattern)));
 }
 
 export function FieldRules::same(rules: FieldRules, field: string) -> FieldRules {
@@ -217,6 +229,7 @@ function problem_of(values: Value, field: FieldInfo, value: Value, rule: Rule) -
         Email => is_email(as_string_or_panic(value)) ? "" : "has to be an email address"
         Url => is_url(as_string_or_panic(value)) ? "" : "has to be a web address"
         OneOf(choices) => choices.contains(as_string_or_panic(value)) ? "" : "has to be one of: " + join(choices, ", ")
+        Matches(regex) => regex.matches(as_string_or_panic(value)) ? "" : "has the wrong format"
         Same(other) => is_same(values, value, other) ? "" : "has to be the same as {other}"
         Check(problem) => problem(as_string_or_panic(value))
     };
