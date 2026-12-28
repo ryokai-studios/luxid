@@ -1,0 +1,126 @@
+grab { mailer, Mail } from "luxid";
+grab { check, check_true } from "checks";
+grab { accept, bind, close, local_address, read, write } from "std::net";
+grab { spawn } from "std::task";
+grab { ends_with, from_bytes, split, starts_with } from "std::text";
+
+const FROM: string = "Kente Shöp <hello@shop.com>";
+
+function hello(to: string, subject: string) -> Mail {
+    return Mail {
+        to: to,
+        subject: subject,
+        text: ".first\nHéllo = 100%\n",
+        html: "<p>Hello</p>"
+    };
+}
+
+# The error that sending this gives, or nothing.
+async function problem_of(address: string, mail: Mail) -> string {
+    try {
+        await mailer(address, FROM).send(mail);
+    } catch (error) {
+        return error.message;
+    }
+
+    return "";
+}
+
+export async function mails_are_kept_for_tests() -> null {
+    let post = mailer("memory:", FROM);
+    await post.send(hello("ama@shop.com", "One"));
+    await post.send(hello("Kofi <kofi@shop.com>", "Two"));
+
+    let sent = post.sent();
+    check("two mails", "{len(sent)} {sent[1].to} {sent[1].subject}", "2 Kofi <kofi@shop.com> Two");
+}
+
+export async function mails_with_mistakes_are_refused() -> null {
+    for (to in ["", "ama", "ama@shop.com, kofi@shop.com", "ama@shop.com\r\nBcc: kofi@shop.com", "A\nB <ama@shop.com>", "<ama@shop.com", "ama@shop.com>"]) {
+        check_true("no mail to {to}", await problem_of("memory:", hello(to, "Hello")) != "");
+    }
+    check("a subject of two lines", await problem_of("memory:", hello("ama@shop.com", "Hello\r\nBcc: kofi@shop.com")), "the subject of a mail can't have a line break");
+    check("nothing in it", await problem_of("memory:", Mail { to: "ama@shop.com", subject: "Hello" }), "a mail needs a `text` or an `html`");
+
+    for (address in ["", "http://localhost", "smtp://", "smtp://ama@localhost", "smtp://localhost:x", "smtp://localhost?a=b"]) {
+        check_true("no server at {address}", await problem_of(address, hello("ama@shop.com", "Hello")) != "");
+    }
+}
+
+# A mail server for one mail, which leaves what it was told in `heard`.
+function serve_mail(listener: i64, offers: string, heard: list<string>) -> null {
+    let mut said = heard;
+    let connection = accept(listener);
+    let mut in_mail = false;
+    write(connection, bytes("220-hello\r\n220 there\r\n"));
+
+    while (true) {
+        let part = match from_bytes(read(connection, 65536)) {
+            Pass(text) => text
+            Fail(error) => ""
+        };
+        if (part == "") stop;
+        said[0] = said[0] + part;
+
+        let mut answer = "250 ok\r\n";
+        if (in_mail) {
+            if (!ends_with(said[0], "\r\n.\r\n")) skip;
+            in_mail = false;
+        } else if (starts_with(part, "EHLO")) {
+            answer = "250-mail\r\n" + offers + "250 8BITMIME\r\n";
+        } else if (starts_with(part, "AUTH")) {
+            # The user `us@er` with the password `p/w`.
+            answer = part == "AUTH PLAIN AHVzQGVyAHAvdw==\r\n" ? "235 ok\r\n" : "535 wrong password\r\n";
+        } else if (starts_with(part, "RCPT TO:<nobody@")) {
+            answer = "550 nobody here\r\n";
+        } else if (starts_with(part, "DATA")) {
+            in_mail = true;
+            answer = "354 go on\r\n";
+        } else if (starts_with(part, "QUIT")) {
+            answer = "221 bye\r\n";
+        }
+        write(connection, bytes(answer));
+    }
+    close(connection);
+}
+
+# Sends to a server of our own, and gives the error and what the server heard.
+async function sent_to(account: string, options: string, offers: string, mail: Mail) -> tuple<string, string> {
+    let listener = bind("127.0.0.1:0", 8);
+    let heard = [""];
+    spawn(fn() -> null => serve_mail(listener, offers, heard));
+
+    let problem = await problem_of("smtp://" + account + local_address(listener) + options, mail);
+    close(listener);
+
+    return (problem, heard[0]);
+}
+
+export async function mails_are_sent() -> null {
+    let auth = "250-AUTH LOGIN PLAIN\r\n";
+    let done = await sent_to("us%40er:p%2Fw@", "", auth, hello("Ama \"A\" <ama@shop.com>", "Größe"));
+    check("no error", done[0], "");
+    for (line in [
+        "MAIL FROM:<hello@shop.com>",
+        "RCPT TO:<ama@shop.com>",
+        "From: =?utf-8?B?S2VudGUgU2jDtnA=?=",
+        "To: \"Ama \\\"A\\\"\" <ama@shop.com>",
+        "Subject: =?utf-8?B?R3LDtsOfZQ==?=",
+        "=2Efirst",
+        "H=C3=A9llo =3D 100%",
+        "<p>Hello</p>",
+        "QUIT"
+    ]) check_true("the server hears {line}", split(done[1], "\r\n").contains(line));
+
+    let wrong = await sent_to("a:b@", "", auth, hello("ama@shop.com", "Hello"));
+    check("a wrong password", wrong[0], "the mail to ama@shop.com wasn't sent: the mail server refused the sign-in: 535 wrong password");
+
+    let nobody = await sent_to("", "", "", hello("nobody@shop.com", "Hello"));
+    check("nobody there", nobody[0], "the mail to nobody@shop.com wasn't sent: the mail server refused the receiver: 550 nobody here");
+
+    let open = await sent_to("a:b@", "?tls=on", auth, hello("ama@shop.com", "Hello"));
+    check_true("no password without TLS", contains(open[0], "has no TLS") && !contains(open[1], "AUTH"));
+
+    let injected = await sent_to("a:b@", "?tls=on", "250-STARTTLS\r\n", hello("ama@shop.com", "Hello"));
+    check_true("no TLS after all", injected[0] != "" && !contains(injected[1], "MAIL"));
+}
