@@ -1,4 +1,4 @@
-grab { get, post, delete, json, empty, fail, required, validate, Route, Request, Response } from "luxid";
+grab { controller, json, empty, fail, required, validate, Route, Request, Response } from "luxid";
 grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
 grab { parse_i64 } from "std::text";
 
@@ -12,7 +12,7 @@ struct NewNote {
     title: string
 }
 
-function index(database: i64) -> Response {
+function index(database: i64, request: Request) -> Response {
     let query = prepare(database, "select id, title from notes order by id");
     let mut notes: list<Note> = [];
 
@@ -79,10 +79,12 @@ function remove(database: i64, request: Request) -> Response {
 
 # Every route of this controller. `main` decides where they are.
 export function routes(database: i64) -> list<Route> {
+    let on = controller(database);
+
     return [
-        get("/", fn(request: Request) -> Response => index(database)),
-        post("/", fn(request: Request) -> Response => create(database, request)),
-        get("/:id", fn(request: Request) -> Response => show(database, request)),
-        delete("/:id", fn(request: Request) -> Response => remove(database, request))
+        on.get("/", index),
+        on.post("/", create),
+        on.get("/:id", show),
+        on.delete("/:id", remove)
     ];
 }
