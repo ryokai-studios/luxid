@@ -15,3 +15,4 @@ grab { Stream, write, write_bytes } from "stream";
 grab { Upload, save_in } from "uploads";
 grab { uploads, upload } from "request";
 grab { Limit, limit, limit_by, client_address } from "limits";
+grab { compress } from "compress";

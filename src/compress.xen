@@ -1,0 +1,67 @@
+grab { gzip } from "std::compress";
+grab { split, trim, lower, starts_with } from "std::text";
+grab { Request, next, header } from "request";
+grab { Response, with_header } from "response";
+grab { shrinks } from "kinds";
+
+# Smaller answers don't get smaller by enough.
+const LEAST: i32 = 1024;
+
+# A middleware that compresses text, such as pages, styles and JSON, for clients that can read
+# that: `.layer(compress)`. Pictures and answers in pieces stay as they are.
+export function compress(request: Request) -> Response {
+    let response = request.next();
+    let whole = len(response.streams) == 0 && len(response.upgrades) == 0;
+    let mut kind = "";
+    let mut done = response.status == 206;
+
+    for (header in response.headers) {
+        let name = lower(header[0]);
+        if (name == "content-type") kind = header[1];
+        if (name == "content-encoding") done = true;
+    }
+    if (done || !whole || len(response.body) < LEAST || !shrinks(kind)) return response;
+
+    # Caches must not give the small one to a client that can't read it.
+    let answer = response.with_header("Vary", "Accept-Encoding");
+    if (!takes_gzip(request.header("accept-encoding", ""))) return answer;
+
+    return match gzip(response.body) {
+        Pass(small) => smaller(answer, small)
+        Fail(error) => answer
+    };
+}
+
+function smaller(response: Response, small: bytes) -> Response {
+    if (len(small) >= len(response.body)) return response;
+
+    let mut headers: list<tuple<string, string>> = [];
+    for (header in response.headers) {
+        # The bytes aren't those of the file any more, only what they mean.
+        let weak = lower(header[0]) == "etag" && !starts_with(header[1], "W/");
+        headers = append(headers, weak ? (header[0], "W/" + header[1]) : header);
+    }
+
+    let mut changed = response;
+    changed.headers = append(headers, ("Content-Encoding", "gzip"));
+    changed.body = small;
+
+    return changed;
+}
+
+# Whether `gzip` or `*` is in the list, and not with the weight 0, which refuses it.
+function takes_gzip(accepted: string) -> bool {
+    let mut any = false;
+
+    for (choice in split(accepted, ",")) {
+        let parts = split(lower(choice), ";");
+        let name = trim(parts[0]);
+        let weight = len(parts) > 1 ? trim(parts[1]) : "";
+        let refused = contains(["q=0", "q=0.0", "q=0.00", "q=0.000"], weight);
+
+        if (name == "gzip") return !refused;
+        if (name == "*") any = !refused;
+    }
+
+    return any;
+}
