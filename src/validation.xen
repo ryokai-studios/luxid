@@ -288,7 +288,7 @@ function characters_in(text: string) -> i64 {
 }
 
 # Whether it looks like one. Only a mail to the address could tell more.
-function is_email(text: string) -> bool {
+export function is_email(text: string) -> bool {
     let parts = split(text, "@");
     if (len(parts) != 2 || parts[0] == "" || has_gaps(text)) return false;
 

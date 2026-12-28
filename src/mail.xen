@@ -1,0 +1,327 @@
+grab { connect as connect_to, close, timeout } from "std::net";
+grab { connect, connect_trusting, upgrade, upgrade_trusting } from "std::tls";
+grab { from_list, join as join_bytes, to_base64 } from "std::bytes";
+grab { ends_with, index_of, join, lower, replace, slice, split, starts_with, trim, upper } from "std::text";
+grab { unix_seconds } from "std::time";
+grab { decode_url } from "url";
+grab { http_date } from "date";
+grab { new_talk, Talk } from "smtp";
+grab { is_email } from "validation";
+grab { is_number, number_of, random_name } from "words";
+grab { encoded_text, encoded_words, is_plain } from "mime";
+
+# A mail to one person. `to` is `ama@shop.com` or `Ama Mensah <ama@shop.com>`. With both a
+# `text` and an `html`, the reader's program picks one.
+export struct Mail {
+    to: string,
+    subject: string,
+    text: string = "",
+    html: string = "",
+    # Where answers go, if not to the sender.
+    reply_to: string = ""
+}
+
+enum Way {
+    # To a mail server.
+    Send(MailServer),
+    # Into the terminal, while you develop.
+    Print,
+    # Into a list, for tests.
+    Keep
+}
+
+struct MailServer {
+    host: string,
+    port: i64,
+    user: string,
+    password: string,
+    # TLS from the first byte, and not only after `STARTTLS`.
+    starts_secure: bool,
+    is_secure: bool,
+    # A file with the certificates to trust, or nothing for those of the system.
+    certificates: string
+}
+
+struct Person {
+    name: string,
+    address: string
+}
+
+export struct Mailer {
+    way: Way,
+    from: Person,
+    # One list in a list, so that all copies see what is added.
+    kept: list<list<Mail>>
+}
+
+# Sends mails: `mailer("smtp://user:password@smtp.example.com", "Kente Shop <hello@shop.com>")`.
+# The address can also be `log:`, which prints them, or `memory:`, which keeps them for `sent`.
+export function mailer(address: string, from: string) -> Mailer {
+    let nothing: list<Mail> = [];
+
+    return Mailer {
+        way: way_of(address),
+        from: person(from),
+        kept: [nothing]
+    };
+}
+
+# With `await`, the handler waits for the mail server and gets its errors. Without it, the
+# client has the answer at once, and an error goes to the log.
+export async function Mailer::send(mailer: Mailer, mail: Mail) -> null {
+    let to = person(mail.to);
+    let message = message_of(mailer.from, to, mail);
+
+    match mailer.way {
+        Send(server) => deliver(server, mailer.from.address, to.address, message)
+        Print => print(mail)
+        Keep => keep(mailer, mail)
+    }
+}
+
+# What a mailer with the address `memory:` has sent, for tests.
+export function Mailer::sent(mailer: Mailer) -> list<Mail> {
+    return mailer.kept[0];
+}
+
+function keep(mailer: Mailer, mail: Mail) -> null {
+    let mut kept = mailer.kept;
+    kept[0] = kept[0].append(mail);
+}
+
+function print(mail: Mail) -> null {
+    let body = mail.text == "" ? mail.html : mail.text;
+    echo("--- mail to {mail.to}\n{mail.subject}\n\n{body}\n---");
+}
+
+# --- The address of the server ---
+
+function way_of(address: string) -> Way {
+    if (address == "log:") return Print;
+    if (address == "memory:") return Keep;
+
+    let starts_secure = starts_with(address, "smtps://");
+    if (!starts_secure && !starts_with(address, "smtp://")) {
+        # Without the address itself, as it may have a password in it.
+        panic("the address for mail has to start with `smtp://` or `smtps://`, or be `log:` or `memory:`");
+    }
+
+    let halves = cut(cut(address, "://")[1], "?");
+    # A password may have an `@` in it, and a host can't.
+    let ends = split(halves[0], "@");
+    let place = ends[len(ends) - 1];
+    let account = len(ends) == 1 ? "" : slice(halves[0], 0, len(halves[0]) - len(place) - 1);
+    let login = cut(account, ":");
+    let server = cut(cut(place, "/")[0], ":");
+    if (account != "" && login[1] == "") panic("the address for mail has a user and no password");
+    if (server[0] == "") panic("the address for mail has no host: write it like `smtp://user:password@smtp.example.com`");
+    if (server[1] != "" && !is_number(server[1])) panic("`{server[1]}` in the address for mail isn't a port");
+
+    return Send(with_options(MailServer {
+        host: server[0],
+        port: server[1] != "" ? number_of(server[1]) : starts_secure ? 465i64 : 587i64,
+        user: decode_url(login[0], false),
+        password: decode_url(login[1], false),
+        starts_secure: starts_secure,
+        is_secure: starts_secure || !["localhost", "127.0.0.1"].contains(server[0]),
+        certificates: ""
+    }, halves[1]));
+}
+
+function with_options(server: MailServer, text: string) -> MailServer {
+    let mut changed = server;
+    for (option in split(text, "&")) {
+        if (option == "") skip;
+
+        let pair = cut(option, "=");
+        if (option == "tls=on") {
+            changed.is_secure = true;
+        } else if (option == "tls=off" && !server.starts_secure) {
+            changed.is_secure = false;
+        } else if (pair[0] == "ca") {
+            changed.certificates = decode_url(pair[1], false);
+        } else {
+            panic("the address for mail can't have the option `{option}`: there are `tls=on`, `tls=off` and `ca=file.pem`");
+        }
+    }
+
+    return changed;
+}
+
+# The text before and after the first `mark`. Without one, the second is empty.
+function cut(text: string, mark: string) -> tuple<string, string> {
+    return match index_of(text, mark) {
+        Some(place) => (slice(text, 0, place), slice(text, place + len(mark), len(text)))
+        None => (text, "")
+    };
+}
+
+# --- The message ---
+
+# Reads `ama@shop.com` or `Ama Mensah <ama@shop.com>`.
+function person(text: string) -> Person {
+    let parts = split(text, "<");
+    let last = parts[len(parts) - 1];
+    let has_name = len(parts) > 1 && ends_with(last, ">");
+    let address = has_name ? slice(last, 0, len(last) - 1) : text;
+    let name = has_name ? trim(slice(text, 0, len(text) - len(last) - 1)) : "";
+
+    let mut is_right = is_email(address) && is_plain(address);
+    for (sign in ["<", ">", ",", ";", ":", "\"", "(", ")", "[", "]", "\\"]) if (contains(address, sign)) is_right = false;
+    if (!is_right) panic("`{text}` isn't an address for mail");
+    one_line(name, "name");
+
+    return Person {
+        name: name,
+        address: address
+    };
+}
+
+# A line break in a header would let whoever wrote the text add headers of their own.
+function one_line(text: string, what: string) -> null {
+    let data = bytes(text);
+    for (i in range(0, len(data))) if (data[i] < 32 || data[i] == 127) panic("the {what} of a mail can't have a line break");
+}
+
+function Person::to_header(person: Person) -> string {
+    if (person.name == "") return person.address;
+    if (!is_plain(person.name) || len(person.name) > 60) return encoded_words(person.name) + "\r\n <" + person.address + ">";
+
+    let name = person.name.replace("\\", "\\\\").replace("\"", "\\\"");
+
+    return "\"" + name + "\" <" + person.address + ">";
+}
+
+function message_of(from: Person, to: Person, mail: Mail) -> string {
+    if (mail.text == "" && mail.html == "") panic("a mail needs a `text` or an `html`");
+    one_line(mail.subject, "subject");
+
+    let is_simple = is_plain(mail.subject) && len(mail.subject) <= 60 && !contains(mail.subject, "=?");
+    let domain = split(from.address, "@")[1];
+    let mut lines = [
+        "From: " + from.to_header(),
+        "To: " + to.to_header(),
+        "Subject: " + (is_simple ? mail.subject : encoded_words(mail.subject)),
+        "Date: " + http_date(unix_seconds()).replace("GMT", "+0000"),
+        "Message-ID: <" + random_name() + "@" + domain + ">",
+        "MIME-Version: 1.0"
+    ];
+    if (mail.reply_to != "") lines = lines.append("Reply-To: " + person(mail.reply_to).to_header());
+
+    if (mail.html == "" || mail.text == "") {
+        return join(lines, "\r\n") + "\r\n" + (mail.html == "" ? part_of("plain", mail.text) : part_of("html", mail.html));
+    }
+
+    # The last one is the one that readers prefer.
+    let mark = random_name();
+    lines = lines + [
+        "Content-Type: multipart/alternative; boundary=\"" + mark + "\"",
+        "",
+        "--" + mark,
+        part_of("plain", mail.text) + "--" + mark,
+        part_of("html", mail.html) + "--" + mark + "--",
+        ""
+    ];
+
+    return join(lines, "\r\n");
+}
+
+function part_of(kind: string, text: string) -> string {
+    return "Content-Type: text/" + kind + "; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + encoded_text(text) + "\r\n";
+}
+
+# --- Sending ---
+
+function deliver(server: MailServer, from: string, to: string, message: string) -> null {
+    let connection = open(server);
+
+    try {
+        timeout(connection, 30000, 30000);
+        converse(new_talk(connection), server, from, to, message);
+    } catch (error) {
+        close(connection);
+        panic("the mail to {to} wasn't sent: {error.message}");
+    }
+
+    close(connection);
+}
+
+function open(server: MailServer) -> i64 {
+    let address = "{server.host}:{server.port}";
+
+    try {
+        if (!server.starts_secure) return connect_to(address);
+
+        let opened = server.certificates == "" ? connect(address, server.host) : connect_trusting(address, server.host, server.certificates);
+
+        return match opened {
+            Pass(connection) => connection
+            Fail(error) => no_connection(error.message)
+        };
+    } catch (error) {
+        panic("no connection to the mail server {address}: {error.message}");
+    }
+}
+
+function no_connection(problem: string) -> i64 {
+    panic(problem);
+}
+
+function converse(talk: Talk, server: MailServer, from: string, to: string, message: string) -> null {
+    let hello = "EHLO " + split(from, "@")[1];
+    talk.expect("220", "a greeting");
+    let mut offers = talk.ask(hello, "250", "EHLO");
+
+    if (server.is_secure && !server.starts_secure) {
+        if (!offers_line(offers, "STARTTLS")) panic("the mail server has no TLS, so everyone on the way could read it. If that is fine, add `?tls=off` to its address");
+        talk.ask("STARTTLS", "220", "STARTTLS");
+        talk.nothing_left();
+        let done = server.certificates == "" ? upgrade(talk.connection, server.host) : upgrade_trusting(talk.connection, server.host, server.certificates);
+        match done {
+            Pass(done) => done
+            Fail(error) => no_tls(error.message)
+        }
+
+        # What it said before could have come from anyone.
+        offers = talk.ask(hello, "250", "EHLO");
+    }
+
+    if (server.user != "") sign_in(talk, offers, server);
+    talk.ask("MAIL FROM:<" + from + ">", "250", "the sender");
+    talk.ask("RCPT TO:<" + to + ">", "25", "the receiver");
+    talk.ask("DATA", "354", "DATA");
+    talk.ask(message + ".", "250", "the mail");
+
+    # The mail is on its way, so nothing that goes wrong from here on matters.
+    try {
+        talk.ask("QUIT", "221", "QUIT");
+    } catch (error) {
+        return;
+    }
+}
+
+function no_tls(problem: string) -> null {
+    panic(problem);
+}
+
+function offers_line(offers: list<string>, name: string) -> bool {
+    for (offer in offers) if (upper(trim(offer)) == name) return true;
+
+    return false;
+}
+
+function sign_in(talk: Talk, offers: list<string>, server: MailServer) -> null {
+    let mut ways: list<string> = [];
+    for (offer in offers) if (starts_with(upper(offer), "AUTH ")) ways = ways + split(upper(offer), " ");
+
+    if (ways.contains("PLAIN")) {
+        let nothing = from_list([0]);
+        talk.ask("AUTH PLAIN " + to_base64(join_bytes([nothing, bytes(server.user), nothing, bytes(server.password)])), "235", "the sign-in");
+    } else if (ways.contains("LOGIN")) {
+        talk.ask("AUTH LOGIN", "334", "the sign-in");
+        talk.ask(to_base64(bytes(server.user)), "334", "the sign-in");
+        talk.ask(to_base64(bytes(server.password)), "235", "the sign-in");
+    } else {
+        panic("the mail server has no sign-in with a password");
+    }
+}
