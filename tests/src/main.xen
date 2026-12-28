@@ -34,7 +34,7 @@ struct NewUser {
 }
 
 function create(request: Request) -> Response {
-    let user = request.read_json<NewUser>();
+    let user: NewUser = request.read_json();
 
     return text("{user.name} {user.age} {len(user.tags)}");
 }

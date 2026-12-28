@@ -75,7 +75,7 @@ struct Profile {
 }
 
 function send_profile(request: Request) -> Response {
-    let profile = request.read_form<Profile>();
+    let profile: Profile = request.read_form();
     let photo = request.upload("photo");
 
     let tags = join(profile.tags, "+");
