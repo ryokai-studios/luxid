@@ -1,0 +1,473 @@
+grab { router, get, post, text, html, json, fail, listen, stream, sized_stream, files, compress, limit, limit_by, client_address, websocket, test_request, Router, Request, Response, Stream, Upload, Socket, Message } from "luxid";
+grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
+grab { spawn } from "std::task";
+grab { run as run_program } from "std::process";
+grab { sleep_millis, monotonic_millis } from "std::time";
+grab { connect, read, write, close, timeout } from "std::net";
+grab { from_bytes, starts_with, ends_with, split, join } from "std::text";
+grab { from_list, xor, slice as cut } from "std::bytes";
+grab { gunzip } from "std::compress";
+grab { read_bytes, write_bytes as write_file } from "std::fs";
+
+# Rate limits, forms with files, answers in pieces, compression, WebSockets and stopping.
+
+function repeated(part: string, doublings: i32) -> string {
+    let mut whole = part;
+    for (i in range(0, doublings)) whole += whole;
+
+    return whole;
+}
+
+function text_of(data: bytes) -> string {
+    return match from_bytes(data) {
+        Pass(text) => text
+        Fail(error) => "not text"
+    };
+}
+
+function from_peer(site: Router, peer: string, forwarded: string) -> Response {
+    let mut request = test_request("GET", "/", "");
+    request.peer = peer;
+    if (forwarded != "") request.headers["x-forwarded-for"] = forwarded;
+
+    return site.handle(request);
+}
+
+function status_from(site: Router, peer: string, forwarded: string) -> string {
+    return "{from_peer(site, peer, forwarded).status}";
+}
+
+export function too_many_requests_are_refused() -> null {
+    let home = fn(request: Request) -> Response => text("home");
+    let site = router().add(get("/", home).with(limit({ requests: 3, seconds: 1 })));
+
+    for (i in range(0, 3)) check("allowed", show(from_peer(site, "1.2.3.4:{5000 + i}", "")), "200 home");
+    let refused = from_peer(site, "1.2.3.4:6000", "9.9.9.9");
+    check("the fourth", show(refused) + header_of(refused, "Retry-After"), "429 {{\"error\":\"too many requests\"}}1");
+    check("someone else", show(from_peer(site, "1.2.3.5:5000", "")), "200 home");
+
+    sleep_millis(350i64);
+    check("a third of the time later", show(from_peer(site, "1.2.3.4:5000", "")), "200 home");
+    check("but only one", status_from(site, "1.2.3.4:5000", ""), "429");
+
+    let behind = router().add(get("/", home)).layer(limit({ requests: 1, seconds: 60, proxies: 1 }));
+    check("through a proxy", status_from(behind, "10.0.0.1:1", "8.8.8.8, 1.1.1.1"), "200");
+    check("another client", status_from(behind, "10.0.0.1:1", "8.8.8.8, 2.2.2.2"), "200");
+    check("with an invented start", status_from(behind, "10.0.0.1:1", "7.7.7.7, 1.1.1.1"), "429");
+
+    let named = router().add(get("/", home)).layer(limit_by({ requests: 1, seconds: 60 }, fn(request: Request) -> string => request.header("x-forwarded-for", "")));
+    check("by name", status_from(named, "a", "ama") + " " + status_from(named, "a", "ama") + " " + status_from(named, "a", "kofi"), "200 429 200");
+    check("no name", status_from(named, "a", "") + " " + status_from(named, "a", ""), "200 200");
+
+    let mut request = test_request("GET", "/", "");
+    let mut found: list<string> = [];
+    for (peer in ["1.2.3.4:80", "[2001:db8:1:2:3:4:5:6]:80", "[2001:db8::1]:80", "[::1]:80", "[::ffff:1.2.3.4]:80", ""]) {
+        request.peer = peer;
+        found = append(found, request.client_address(0));
+    }
+    check("addresses", join(found, " "), "1.2.3.4 2001:db8:1:2::/64 2001:db8:0:0::/64 0:0:0:0::/64 1.2.3.4 ");
+}
+
+struct Profile {
+    name: string,
+    tags: list<string> = []
+}
+
+function send_profile(request: Request) -> Response {
+    let profile = request.read_form<Profile>();
+    let photo = request.upload("photo");
+
+    let tags = join(profile.tags, "+");
+    let more = len(request.uploads("more"));
+
+    return text("{profile.name} {tags} {photo.name} {photo.kind} [{text_of(photo.data)}] {more}");
+}
+
+function posted(kind: string, body: string) -> string {
+    let mut request = test_request("POST", "/", body);
+    request.headers["content-type"] = kind;
+
+    return show(router().add(post("/", send_profile)).handle(request));
+}
+
+function part(head: string, body: string) -> string {
+    return "--XX\r\nContent-Disposition: form-data; " + head + "\r\n\r\n" + body + "\r\n";
+}
+
+export function files_come_with_forms() -> null {
+    let kind = "multipart/form-data; boundary=XX";
+    let photo = part("name=\"photo\"; filename=\"C:\\\\me\\\\a;b.png\"\r\nContent-Type: image/png", "one\r\n--X\r\ntwo");
+    let name = part("name=\"name\"", "Ama é");
+
+    check("a form with a file", posted(kind, name + photo + "--XX--\r\n"), "200 Ama é  a;b.png image/png [one\r\n--X\r\ntwo] 0");
+    check("a quoted boundary", posted("Multipart/Form-Data; charset=utf-8; boundary=\"XX\"", name + photo + "--XX--"), "200 Ama é  a;b.png image/png [one\r\n--X\r\ntwo] 0");
+    check("several", posted(kind, name + part("name=tags", "a") + part("name=\"tags\"", "b") + photo + part("name=\"more\"; filename=\"\"", "") + part("name=\"more\"; filename=\"x\"", "") + "--XX--"), "200 Ama é a+b a;b.png image/png [one\r\n--X\r\ntwo] 1");
+    check("a name beyond ASCII", posted(kind, name + part("name=\"photo\"; filename=\"e.txt\"; filename*=UTF-8''%C3%A9.txt", "x") + "--XX--"), "200 Ama é  é.txt application/octet-stream [x] 0");
+
+    check("no file", posted(kind, name + "--XX--"), "422 {{\"error\":\"photo is missing\"}}");
+    check("no text", posted(kind, photo + "--XX--"), "422 {{\"error\":\"name is missing\"}}");
+    check("no end", posted(kind, name + photo), "422 {{\"error\":\"the form ends too early\"}}");
+    check("cut off", posted(kind, "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhalf"), "422 {{\"error\":\"the form ends too early\"}}");
+    check("no boundary", posted("multipart/form-data", name), "422 {{\"error\":\"the form has no boundary\"}}");
+    check("another boundary", posted("multipart/form-data; boundary=YY", name), "422 {{\"error\":\"the form doesn't start with its boundary\"}}");
+    check("no name", posted(kind, part("size=1", "x") + "--XX--"), "422 {{\"error\":\"a field has no name\"}}");
+    check("empty", posted(kind, ""), "422 {{\"error\":\"the form doesn't start with its boundary\"}}");
+    check("too many", posted(kind, repeated(part("name=\"a\"", ""), 10) + "--XX--"), "422 {{\"error\":\"there are more than 1000 fields\"}}");
+}
+
+export function files_are_saved_under_new_names() -> null {
+    for (names in [("a.PNG", ".png"), ("a.html", ""), ("a.svg", ""), ("../../a", ""), ("a.png/../b.js", ""), ("png", ""), ("a.unknown", "")]) {
+        let upload = Upload {
+            field: "photo",
+            name: names[0],
+            kind: "image/png",
+            data: bytes("data")
+        };
+        let saved = upload.save_in("target");
+        check("the ending of {names[0]}", "{len(saved)} {ends_with(saved, names[1])}", "{32 + len(names[1])} true");
+        check("what is in it", match read_bytes("target/" + saved) {
+            Pass(data) => text_of(data)
+            Fail(error) => error.message
+        }, "data");
+    }
+}
+
+function unpacked(response: Response) -> string {
+    return match gunzip(response.body, 1000000i64) {
+        Pass(data) => text_of(data)
+        Fail(error) => error.message
+    };
+}
+
+function accepting(site: Router, path: string, accepted: string) -> Response {
+    let mut request = test_request("GET", path, "");
+    request.headers["accept-encoding"] = accepted;
+
+    return site.handle(request);
+}
+
+function long_or_not(request: Request) -> Response {
+    let long = repeated("abcdefgh", 8);
+
+    if (request.path == "/long") return text(long).with_header("ETag", "\"1\"");
+    if (request.path == "/short") return text("short");
+    if (request.path == "/picture") return text(long).with_header("Content-Type", "image/png");
+    if (request.path == "/done") return text(long).with_header("Content-Encoding", "br");
+
+    return stream("text/plain", fn(out: Stream) -> null => out.write(long));
+}
+
+export function text_is_compressed() -> null {
+    let long = repeated("abcdefgh", 8);
+    let site = router().add(get("/*path", long_or_not)).layer(compress);
+    let ask = fn(path: string, accepted: string) -> Response => accepting(site, path, accepted);
+
+    let small = ask("/long", "deflate, gzip;q=1.0");
+    check("small", header_of(small, "Content-Encoding") + header_of(small, "Vary") + header_of(small, "ETag"), "gzipAccept-EncodingW/\"1\"");
+    check_true("smaller and the same", len(small.body) < 200 && unpacked(small) == long);
+    check("any", header_of(ask("/long", "*"), "Content-Encoding"), "gzip");
+
+    for (accepted in ["", "br", "gzip;q=0", "*;q=0", "gzip; q=0.0, *"]) {
+        let plain = ask("/long", accepted);
+        check("not for {accepted}", header_of(plain, "Content-Encoding") + header_of(plain, "Vary") + header_of(plain, "ETag"), "Accept-Encoding\"1\"");
+        check_true("whole", plain.body_text() == long);
+    }
+    for (path in ["/short", "/picture", "/stream"]) check(path, header_of(ask(path, "gzip"), "Content-Encoding"), "");
+    check("already", header_of(ask("/done", "gzip"), "Content-Encoding"), "br");
+}
+
+# A server for the rest, and what its WebSockets heard.
+export function live_site(heard: map<string, string>) -> Router {
+    return router()
+        .add(get("/pieces", fn(request: Request) -> Response => stream("text/plain", fn(out: Stream) -> null {
+            out.write("one");
+            out.write("");
+            sleep_millis(20i64);
+            out.write("two and more than fifteen");
+        })))
+        .add(get("/sized", fn(request: Request) -> Response => sized_stream("text/plain", 6i64, fn(out: Stream) -> null {
+            out.write("abc");
+            out.write("def");
+        })))
+        .add(get("/broken", fn(request: Request) -> Response => stream("text/plain", fn(out: Stream) -> null {
+            out.write("one");
+            panic("on purpose");
+        })))
+        .add(get("/endless", fn(request: Request) -> Response => stream("text/event-stream", fn(out: Stream) -> null {
+            while (out.is_open()) {
+                out.write("data: x\n\n");
+                sleep_millis(5i64);
+            }
+        })))
+        .add(get("/slow", fn(request: Request) -> Response {
+            sleep_millis(300i64);
+            return text("slow but whole");
+        }))
+        .add(post("/size", fn(request: Request) -> Response => text("{len(request.body)}")))
+        .add(get("/socket", fn(request: Request) -> Response => websocket(request, { message_limit: 100000 }, fn(socket: Socket) -> null {
+            while (true) {
+                let message = socket.receive();
+                let answer = match message {
+                    Some(some) => match some {
+                        Text(text) => "text " + text
+                        Binary(data) => "bytes {len(data)}"
+                    }
+                    None => ""
+                };
+                if (answer == "") stop;
+                if (answer == "text crash") panic("on purpose");
+                if (answer == "text bye") return;
+                if (answer == "bytes 3") {
+                    socket.send_bytes(from_list([1, 2, 3]));
+                } else {
+                    socket.send(answer);
+                }
+            }
+
+            let mut notes = heard;
+            notes["ended"] = "yes";
+        })))
+        .nest("/files", files("target", {}));
+}
+
+export function answers_come_in_pieces(address: string) -> null {
+    let ask = fn(line: string, headers: string) -> string => talk(address, [line + "\r\nHost: a\r\nConnection: close\r\n" + headers + "\r\n"]);
+
+    check("chunks", without_date(ask("GET /pieces HTTP/1.1", "")), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n19\r\ntwo and more than fifteen\r\n0\r\n\r\n");
+    check("an old client", without_date(ask("GET /pieces HTTP/1.0", "")), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nonetwo and more than fifteen");
+    check("only the head", without_date(ask("HEAD /pieces HTTP/1.1", "")), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+    check("a known size", without_date(ask("GET /sized HTTP/1.1", "")), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef");
+    check_true("an error has no end", ends_with(talk(address, ["GET /broken HTTP/1.1\r\nHost: a\r\n\r\n"]), "3\r\none\r\n"));
+
+    let two = talk(address, ["GET /pieces HTTP/1.1\r\nHost: a\r\n\r\nGET /sized HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"]);
+    check_true("the connection goes on", len(split(two, "HTTP/1.1 200 OK")) == 3 && ends_with(two, "abcdef"));
+
+    let large = "POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1048576\r\n\r\n" + repeated("0123456789abcdef", 16);
+    check_true("a large body", ends_with(talk(address, [large]), "\r\n1048576"));
+}
+
+function ask_file(address: string, path: string, headers: string) -> string {
+    return talk(address, ["GET /files/{path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n" + headers + "\r\n"]);
+}
+
+function body_of(answer: string) -> string {
+    return split(answer, "\r\n\r\n")[1];
+}
+
+# The status, which part it is, and the part.
+function ask_range(address: string, path: string, range: string) -> string {
+    let answer = ask_file(address, path, "Range: {range}\r\n");
+    let mut place = "";
+    for (line in split(answer, "\r\n")) if (starts_with(line, "Content-Range: ")) place = line;
+
+    return "{status_of(answer)} {place} {body_of(answer)}";
+}
+
+export function parts_of_files_are_served(address: string) -> null {
+    let whole = repeated("0123456789", 15);
+    write_file("target/large.txt", bytes(whole));
+    write_file("target/small.txt", bytes("0123456789"));
+    write_file("target/empty.txt", bytes(""));
+
+    let ask = fn(path: string, headers: string) -> string => ask_file(address, path, headers);
+    let range_of = fn(path: string, range: string) -> string => ask_range(address, path, range);
+
+    check_true("a large file", body_of(ask("large.txt", "")) == whole);
+    check("the middle", range_of("small.txt", "bytes=2-4"), "206 Content-Range: bytes 2-4/10 234");
+    check("the rest", range_of("small.txt", "bytes=7-"), "206 Content-Range: bytes 7-9/10 789");
+    check("the end", range_of("small.txt", "bytes=-2"), "206 Content-Range: bytes 8-9/10 89");
+    check("too much", range_of("small.txt", "bytes=8-99"), "206 Content-Range: bytes 8-9/10 89");
+    check("more than all", range_of("small.txt", "bytes=-99"), "206 Content-Range: bytes 0-9/10 0123456789");
+    check("beyond", range_of("small.txt", "bytes=10-"), "416 Content-Range: bytes */10 {{\"error\":\"Range Not Satisfiable\"}}");
+    check("nothing", range_of("empty.txt", "bytes=0-"), "416 Content-Range: bytes */0 {{\"error\":\"Range Not Satisfiable\"}}");
+    check("none of the end", range_of("small.txt", "bytes=-0"), "416 Content-Range: bytes */10 {{\"error\":\"Range Not Satisfiable\"}}");
+    for (range in ["bytes=4-2", "bytes=-", "bytes=a-b", "lines=1-2", "bytes=0-1,3-4", "bytes=99999999999999999999-"]) check("not a range: {range}", range_of("small.txt", range), "200  0123456789");
+    check("another version", status_of(ask("small.txt", "Range: bytes=2-4\r\nIf-Range: \"old\"\r\n")), "200");
+
+    let large = range_of("large.txt", "bytes=5-300004");
+    check_true("a large part", starts_with(large, "206 Content-Range: bytes 5-300004/327680 5678") && len(large) == 300000 + len("206 Content-Range: bytes 5-300004/327680 "));
+}
+
+struct Client {
+    connection: i64,
+    unread: list<bytes>
+}
+
+function take(client: Client, size: i32) -> bytes {
+    let mut unread = client.unread;
+    while (len(unread[0]) < size) {
+        let part = read(client.connection, 65536i64);
+        if (len(part) == 0) panic("the server left");
+        unread[0] = unread[0] + part;
+    }
+
+    let first = cut(unread[0], 0, size);
+    unread[0] = cut(unread[0], size, len(unread[0]));
+
+    return first;
+}
+
+const KEY: string = "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+function open_socket(address: string) -> Client {
+    let connection = connect(address);
+    timeout(connection, 5000i64, 5000i64);
+    write(connection, bytes("GET /socket HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n" + KEY + "\r\n"));
+
+    let client = Client {
+        connection: connection,
+        unread: [bytes("")]
+    };
+    let mut head = "";
+    while (!ends_with(head, "\r\n\r\n")) head += text_of(take(client, 1));
+    # This is the example in RFC 6455.
+    check("an open socket", without_date(head), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nConnection: Upgrade\r\n\r\n");
+
+    return client;
+}
+
+# Sends a frame with its first byte and its data, and a mask as clients have to.
+function put(client: Client, first: i32, data: bytes) -> null {
+    let size = len(data);
+    let mut head = [first];
+    if (size < 126) {
+        head = append(head, 128 + size);
+    } else if (size < 65536) {
+        head = head + [254, size / 256, size - size / 256 * 256];
+    } else {
+        head = head + [255, 0, 0, 0, 0, 0, size / 65536, size / 256 - size / 65536 * 256, size - size / 256 * 256];
+    }
+    let key = from_list([7, 0, 200, 31]);
+
+    write(client.connection, from_list(head) + key + xor(data, key));
+}
+
+# The next frame: its first byte, and its text or the code of a goodbye.
+function hear(client: Client) -> string {
+    let head = take(client, 2);
+    let mut size = head[1];
+    if (size == 126) {
+        let more = take(client, 2);
+        size = more[0] * 256 + more[1];
+    } else if (size == 127) {
+        let more = take(client, 8);
+        size = (more[5] * 256 + more[6]) * 256 + more[7];
+    }
+    let data = take(client, size);
+
+    if (head[0] == 136 && size == 2) return "closed {data[0] * 256 + data[1]}";
+    if (size > 1000) return "{head[0]} {size} bytes";
+    return "{head[0]} {text_of(data)}";
+}
+
+function after(address: string, first: i32, data: bytes) -> string {
+    let client = open_socket(address);
+    client.put(first, data);
+    let answer = client.hear();
+    close(client.connection);
+
+    return answer;
+}
+
+export function sockets_carry_messages(address: string) -> null {
+    let client = open_socket(address);
+    client.put(129, bytes("hello é"));
+    check("a text", client.hear(), "129 text hello é");
+    client.put(130, from_list([9, 9, 9]));
+    check("bytes", client.hear(), "130 " + text_of(from_list([1, 2, 3])));
+    client.put(129, bytes(repeated("a", 9)));
+    check("a longer text", client.hear(), "129 " + "text " + repeated("a", 9));
+    client.put(130, bytes(repeated("a", 16)));
+    check("a long message", client.hear(), "129 bytes 65536");
+    client.put(129, bytes(repeated("a", 16)));
+    check("and back", client.hear(), "129 65541 bytes");
+
+    # A message in pieces, with a ping between them.
+    client.put(1, bytes("one "));
+    client.put(137, bytes("ping"));
+    client.put(0, bytes("two "));
+    client.put(128, bytes("three"));
+    check("a ping", client.hear(), "138 ping");
+    check("the pieces", client.hear(), "129 text one two three");
+
+    client.put(136, from_list([3, 232]));
+    check("goodbye", client.hear(), "closed 1000");
+    check("and the end", "{len(read(client.connection, 10i64))}", "0");
+    close(client.connection);
+
+    check("the end of the work", after(address, 129, bytes("bye")), "closed 1000");
+    check("an error in the work", after(address, 129, bytes("crash")), "closed 1011");
+    check("not UTF-8", after(address, 129, from_list([255, 254])), "closed 1007");
+    check("too large", after(address, 130, bytes(repeated("a", 17))), "closed 1009");
+    check("an unknown kind", after(address, 131, bytes("x")), "closed 1002");
+    check("an extension", after(address, 193, bytes("x")), "closed 1002");
+    check("a piece of nothing", after(address, 128, bytes("x")), "closed 1002");
+    check("a large ping", after(address, 137, bytes(repeated("a", 7))), "closed 1002");
+    check("a wrong goodbye", after(address, 136, from_list([3, 237])), "closed 1002");
+
+    let bare = open_socket(address);
+    write(bare.connection, from_list([129, 1, 97]));
+    check("without a mask", bare.hear(), "closed 1002");
+    close(bare.connection);
+}
+
+export function sockets_are_checked(address: string) -> null {
+    let ask = fn(headers: string) -> string => status_of(talk(address, ["GET /socket HTTP/1.1\r\nHost: a.example:80\r\nConnection: Upgrade, close\r\n" + headers + "\r\n"]));
+    let upgrade = "Upgrade: websocket\r\n";
+
+    check("no socket", ask(""), "426");
+    check("an old version", ask(upgrade + "Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"), "426");
+    check("no key", ask(upgrade + "Sec-WebSocket-Version: 13\r\n"), "400");
+    check("a short key", ask(upgrade + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: YWJj\r\n"), "400");
+    check("another site", ask(upgrade + KEY + "Origin: https://evil.example\r\n"), "403");
+    check("a sandbox", ask(upgrade + KEY + "Origin: null\r\n"), "403");
+}
+
+export function silent_sockets_are_asked(address: string) -> null {
+    let client = open_socket(address);
+    # The server's `idle_ms` is 400.
+    check("a sign of life", client.hear(), "137 ");
+    client.put(138, bytes(""));
+    check("and another", client.hear(), "137 ");
+    let start = monotonic_millis();
+    check("no answer", "{len(read(client.connection, 10i64))}", "0");
+    check_true("after a while", monotonic_millis() - start > 200);
+    close(client.connection);
+}
+
+# Asks this program to stop, while the server has things to do.
+export function a_server_finishes(address: string, ended: map<string, string>) -> null {
+    let answers: map<string, string> = {};
+    for (path in ["slow", "endless"]) {
+        spawn(fn() -> null {
+            let mut found = answers;
+            found[path] = talk(address, ["GET /{path} HTTP/1.1\r\nHost: a\r\n\r\n"]);
+        });
+    }
+    let client = open_socket(address);
+    sleep_millis(100i64);
+
+    let start = monotonic_millis();
+    run_program("sh", ["-c", "kill -TERM $PPID"]);
+    check("a socket", client.hear(), "closed 1001");
+    client.put(136, from_list([3, 233]));
+    close(client.connection);
+
+    while (!contains(ended, "served")) sleep_millis(5i64);
+    let took = monotonic_millis() - start;
+    # The slow one needs about 200 more, and none waits for the limit of 10 seconds.
+    check_true("it stops soon, not after {took}", took < 2000);
+
+    while (len(answers) < 2) sleep_millis(5i64);
+    let slow = answers["slow"];
+    check_true("the slow answer is whole", ends_with(slow, "slow but whole") && len(split(slow, "Connection: close")) == 2);
+    check_true("the endless one has an end", ends_with(answers["endless"], "\r\n0\r\n\r\n"));
+
+    let mut refused = false;
+    try {
+        close(connect(address));
+    } catch (error) {
+        refused = true;
+    }
+    check_true("nobody else gets in", refused);
+}

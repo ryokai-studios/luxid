@@ -1,4 +1,6 @@
 grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie } from "luxid";
+grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
+grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes } from "live";
 grab { http_date } from "luxid/date";
 grab { spawn, wait_all } from "std::task";
 grab { sleep_millis, monotonic_millis } from "std::time";
@@ -7,22 +9,6 @@ grab { from_bytes, starts_with, ends_with, split, slice, join } from "std::text"
 grab { write as write_file, create_dir } from "std::fs";
 
 # Run with `xenith run`. It stops at the first check that fails.
-
-function check(name: string, found: string, expected: string) -> null {
-    if (found == expected) return;
-
-    panic("{name}\n  found:    {found}\n  expected: {expected}");
-}
-
-function check_true(name: string, holds: bool) -> null {
-    if (!holds) panic("{name}");
-}
-
-function show(response: Response) -> string {
-    let body = response.body_text();
-
-    return "{response.status} {body}";
-}
 
 function ask(site: Router, method: string, path: string) -> string {
     return show(site.handle(test_request(method, path, "")));
@@ -479,14 +465,6 @@ function answers_are_made() -> null {
     check("queries", request.query("a", "") + "," + request.query("b", "") + "," + request.query("c", "-") + "," + request.query("d", "-"), "1,x y!,,-");
 }
 
-# The last header with this name, or nothing.
-function header_of(response: Response, name: string) -> string {
-    let mut found = "";
-    for (header in response.headers) if (header[0] == name) found = header[1];
-
-    return found;
-}
-
 function refuses(name: string, make: fn() -> Response, message: string) -> null {
     let mut found = "nothing was refused";
     try {
@@ -533,49 +511,6 @@ function dates_are_written() -> null {
 }
 
 # --- Over connections ---
-
-# Everything that comes back for these bytes, until the server closes the connection.
-function talk(address: string, sent: list<string>) -> string {
-    let connection = connect(address);
-    let mut answer = bytes("");
-
-    timeout(connection, 5000i64, 5000i64);
-    try {
-        for (part in sent) {
-            write(connection, bytes(part));
-            if (len(sent) > 1) sleep_millis(15i64);
-        }
-
-        while (true) {
-            let part = read(connection, 65536i64);
-            if (len(part) == 0) stop;
-            answer += part;
-        }
-    } catch (error) {
-        # The server may close while this side still writes.
-    }
-    close(connection);
-
-    return match from_bytes(answer) {
-        Pass(text) => text
-        Fail(error) => "not text"
-    };
-}
-
-# The date is another one every time.
-function without_date(answer: string) -> string {
-    let mut lines: list<string> = [];
-    for (line in split(answer, "\r\n")) if (!starts_with(line, "Date: ")) lines = append(lines, line);
-
-    check_true("one date", len(split(answer, "\r\nDate: ")) == 2);
-    return join(lines, "\r\n");
-}
-
-function status_of(answer: string) -> string {
-    let words = split(answer, " ");
-
-    return len(words) > 1 ? words[1] : "none";
-}
 
 function echo_back(request: Request) -> Response {
     return match request.read_text() {
@@ -690,6 +625,10 @@ function main() -> i32 {
     other_sites_are_let_in();
     files_are_served();
     sessions_end_and_are_renewed();
+    too_many_requests_are_refused();
+    files_come_with_forms();
+    files_are_saved_under_new_names();
+    text_is_compressed();
     echo("routing: ok");
 
     let site = router()
@@ -711,5 +650,24 @@ function main() -> i32 {
     files_stay_in_their_folder(server.address);
 
     echo("connections: ok");
+
+    let heard: map<string, string> = {};
+    let live = listen("127.0.0.1:0", { idle_ms: 400 });
+    let ended: map<string, string> = {};
+    spawn(fn() -> null {
+        live.serve(live_site(heard));
+        let mut notes = ended;
+        notes["served"] = "yes";
+    });
+    answers_come_in_pieces(live.address);
+    parts_of_files_are_served(live.address);
+    sockets_are_checked(live.address);
+    sockets_carry_messages(live.address);
+    silent_sockets_are_asked(live.address);
+    echo("live: ok");
+
+    # This stops both servers, so it is last.
+    a_server_finishes(live.address, ended);
+    echo("stopping: ok");
     return 0;
 }
