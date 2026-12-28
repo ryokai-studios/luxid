@@ -1,0 +1,454 @@
+grab { read, write, timeout } from "std::net";
+grab { slice as cut, join as join_bytes, from_list, xor, to_base64, from_base64 } from "std::bytes";
+grab { split, trim, lower, from_bytes } from "std::text";
+grab { sha1 } from "std::crypto";
+grab { spawn } from "std::task";
+grab { sleep_millis, monotonic_millis } from "std::time";
+grab { write_stderr_line } from "std::io";
+grab { Request, header } from "request";
+grab { Response, empty, fail, with_header } from "response";
+grab { Line } from "work";
+grab { position_in } from "url";
+
+export struct SocketOptions {
+    # Sites whose pages may connect, beside this one, such as `https://app.example.com`. `*` is
+    # all of them. Browsers don't ask first, as they do for `cors`.
+    origins: list<string> = [],
+    # The largest message a client may send, in bytes.
+    message_limit: i32 = 1048576
+}
+
+export enum Message {
+    Text(string),
+    Binary(bytes)
+}
+
+# An open connection to a page. Copies share everything that changes, so any task can `send`.
+export struct Socket {
+    line: Line,
+    message_limit: i32,
+    # One item: what came from the client and isn't read yet.
+    unread: list<bytes>,
+    # One item: what waits to be sent.
+    waiting: list<list<bytes>>,
+    # See the constants below.
+    state: list<i32>
+}
+
+# The places in `state`. Whether we may still send, and the client.
+const CLOSED: i32 = 0;
+const CLIENT_CLOSED: i32 = 1;
+# Whether a task writes what waits, and how many bytes that is.
+const WRITING: i32 = 2;
+const WAITING: i32 = 3;
+# Whether the client was asked for a sign of life.
+const ASKED: i32 = 4;
+
+# What a client that doesn't read may leave waiting, in bytes, before it is given up.
+const MOST_WAITING: i32 = 8388608;
+# What a frame needs beside its data, so that empty ones count too.
+const FRAME_COST: i32 = 128;
+const SALT: string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+# The kinds of frames.
+const TEXT: i32 = 1;
+const BINARY: i32 = 2;
+const CLOSE: i32 = 8;
+const PING: i32 = 9;
+const PONG: i32 = 10;
+
+# Answers a page that opens a WebSocket. `work` has the connection until it returns:
+# `websocket(request, {}, fn(socket: Socket) -> null { ... })`.
+export function websocket(request: Request, options: SocketOptions, work: fn(Socket) -> null) -> Response {
+    let asks = request.method == "GET" && lower(request.header("upgrade", "")) == "websocket" && has_word(request.header("connection", ""), "upgrade");
+    if (!asks || request.header("sec-websocket-version", "") != "13") {
+        return fail(426, "expected a WebSocket").with_header("Upgrade", "websocket").with_header("Sec-WebSocket-Version", "13");
+    }
+
+    let key = request.header("sec-websocket-key", "");
+    let key_length = match from_base64(key) {
+        Some(data) => len(data)
+        None => 0
+    };
+    if (key_length != 16) return fail(400, "Bad Request");
+    if (!is_welcome(request, options.origins)) return fail(403, "this origin is not allowed");
+
+    let mut response = empty(101)
+        .with_header("Upgrade", "websocket")
+        .with_header("Sec-WebSocket-Accept", to_base64(sha1(bytes(key + SALT))));
+    response.upgrades = [fn(line: Line, start: bytes) -> null => run(line, start, options.message_limit, work)];
+
+    return response;
+}
+
+function has_word(header: string, word: string) -> bool {
+    for (part in split(lower(header), ",")) if (trim(part) == word) return true;
+
+    return false;
+}
+
+# Without this, any page that a visitor opens could use their cookies here.
+function is_welcome(request: Request, origins: list<string>) -> bool {
+    let origin = request.header("origin", "");
+    # Programs that aren't browsers send none, and could send any.
+    if (origin == "" || contains(origins, "*") || contains(origins, origin)) return true;
+
+    let parts = split(origin, "://");
+
+    return len(parts) == 2 && parts[1] == lower(request.header("host", ""));
+}
+
+function run(line: Line, start: bytes, message_limit: i32, work: fn(Socket) -> null) -> null {
+    let none: list<bytes> = [];
+    let socket = Socket {
+        line: line,
+        message_limit: message_limit,
+        unread: [start],
+        waiting: [none],
+        state: [0, 0, 0, 0, 0]
+    };
+    let name = "{line.connection}";
+    let mut closers = line.work.closers;
+    closers[name] = fn() -> null => end(socket, 1001);
+
+    try {
+        work(socket);
+        end(socket, 1000);
+    } catch (error) {
+        write_stderr_line("a WebSocket: {error.message} ({error.file}:{error.line})");
+        end(socket, 1011);
+    }
+
+    remove(closers, name);
+    leave(socket);
+}
+
+# Lets the last frames go out, and gives the client a moment to say goodbye too.
+function leave(socket: Socket) -> null {
+    while (socket.state[WRITING] == 1) sleep_millis(5i64);
+
+    let deadline = monotonic_millis() + 1000;
+    try {
+        timeout(socket.line.connection, 1000i64, 1000i64);
+        while (socket.state[CLIENT_CLOSED] == 0 && monotonic_millis() < deadline) next_message(socket);
+    } catch (error) {
+    }
+}
+
+export function is_open(socket: Socket) -> bool {
+    return socket.state[CLOSED] == 0;
+}
+
+# Sends a text, and tells whether the connection is still open. This doesn't wait for the
+# client, so one that is slow doesn't hold up a chat.
+export function send(socket: Socket, text: string) -> bool {
+    return send_frame(socket, TEXT, bytes(text));
+}
+
+export function send_bytes(socket: Socket, data: bytes) -> bool {
+    return send_frame(socket, BINARY, data);
+}
+
+# Says goodbye. After this, `receive` gives `None`.
+export function close(socket: Socket) -> null {
+    end(socket, 1000);
+}
+
+# The next message, or `None` when the client is gone. It waits as long as that takes.
+export function receive(socket: Socket) -> Option<Message> {
+    while (socket.is_open()) {
+        let found = next_message(socket);
+        let is_there = match found {
+            Some(message) => true
+            None => false
+        };
+
+        if (is_there) return found;
+    }
+
+    return None;
+}
+
+# The same for text only. Any other message ends the connection.
+export function receive_text(socket: Socket) -> Option<string> {
+    return match socket.receive() {
+        Some(message) => text_in(socket, message)
+        None => no_text()
+    };
+}
+
+function text_in(socket: Socket, message: Message) -> Option<string> {
+    return match message {
+        Text(text) => some_text(text)
+        Binary(data) => only_text(socket)
+    };
+}
+
+function some_text(text: string) -> Option<string> {
+    return Some(text);
+}
+
+function no_text() -> Option<string> {
+    return None;
+}
+
+function only_text(socket: Socket) -> Option<string> {
+    end(socket, 1003);
+
+    return None;
+}
+
+function mark(socket: Socket, place: i32, value: i32) -> null {
+    let mut state = socket.state;
+    state[place] = value;
+}
+
+# Both directions are over, without a goodbye.
+function give_up(socket: Socket) -> null {
+    mark(socket, CLOSED, 1);
+    mark(socket, CLIENT_CLOSED, 1);
+}
+
+function end(socket: Socket, code: i32) -> null {
+    if (!socket.is_open()) return;
+
+    send_frame(socket, CLOSE, from_list([code / 256, code - code / 256 * 256]));
+    mark(socket, CLOSED, 1);
+}
+
+function send_frame(socket: Socket, kind: i32, data: bytes) -> bool {
+    if (!socket.is_open()) return false;
+
+    let size = len(data);
+    let mut head = [128 + kind];
+    if (size < 126) {
+        head = append(head, size);
+    } else if (size < 65536) {
+        head = head + [126, size / 256, size - size / 256 * 256];
+    } else {
+        let high = size / 65536;
+        let low = size - high * 65536;
+        head = head + [127, 0, 0, 0, 0, high / 256, high - high / 256 * 256, low / 256, low - low / 256 * 256];
+    }
+
+    let cost = size + FRAME_COST;
+    if (socket.state[WAITING] + cost > MOST_WAITING) {
+        give_up(socket);
+        return false;
+    }
+
+    # Taken out while it grows. With two owners, it would be copied each time.
+    let none: list<bytes> = [];
+    let mut waiting = socket.waiting;
+    let mut queue = waiting[0];
+    waiting[0] = none;
+    queue = append(queue, from_list(head));
+    queue = append(queue, data);
+    waiting[0] = queue;
+    mark(socket, WAITING, socket.state[WAITING] + cost);
+
+    if (socket.state[WRITING] == 0) {
+        mark(socket, WRITING, 1);
+        spawn(fn() -> null => write_waiting(socket));
+    }
+
+    return true;
+}
+
+# One task at a time writes, so that frames don't get mixed up.
+function write_waiting(socket: Socket) -> null {
+    try {
+        while (len(socket.waiting[0]) > 0) {
+            let data = join_bytes(socket.waiting[0]);
+            let none: list<bytes> = [];
+            let mut waiting = socket.waiting;
+            waiting[0] = none;
+            mark(socket, WAITING, 0);
+
+            write(socket.line.connection, data);
+        }
+    } catch (error) {
+        give_up(socket);
+    }
+
+    mark(socket, WRITING, 0);
+}
+
+# Raised to end a connection with a code that says why.
+const WRONG: string = "wrong frame ";
+
+function wrong(code: i32) -> null {
+    panic("{WRONG}{code}");
+}
+
+# Waits until there are this many bytes, and takes them.
+function take(socket: Socket, size: i32) -> bytes {
+    let mut parts = [socket.unread[0]];
+    let mut length = len(parts[0]);
+
+    while (length < size) {
+        let part = read_some(socket);
+        parts = append(parts, part);
+        length += len(part);
+    }
+
+    let all = len(parts) == 1 ? parts[0] : join_bytes(parts);
+    let mut unread = socket.unread;
+    unread[0] = cut(all, size, len(all));
+
+    return cut(all, 0, size);
+}
+
+# Someone who says nothing for a while is asked for a sign of life, and given up if there is
+# none until the same time is over again.
+function read_some(socket: Socket) -> bytes {
+    while (true) {
+        let mut problem = "";
+
+        try {
+            let part = read(socket.line.connection, 16384i64);
+            if (len(part) == 0) panic("the client left");
+
+            mark(socket, ASKED, 0);
+            return part;
+        } catch (error) {
+            problem = error.message;
+        }
+
+        if (problem != "the TCP connection took too long" || socket.state[ASKED] == 1 || !socket.is_open()) panic(problem);
+        mark(socket, ASKED, 1);
+        send_frame(socket, PING, bytes(""));
+    }
+
+    return bytes("");
+}
+
+struct Frame {
+    ends: bool,
+    kind: i32,
+    data: bytes
+}
+
+function read_frame(socket: Socket, room: i32) -> Frame {
+    let head = take(socket, 2);
+    let ends = head[0] > 127;
+    let kind = ends ? head[0] - 128 : head[0];
+    let mut size = head[1] - 128;
+
+    # Extensions weren't agreed on, clients have to mask what they send, and frames about the
+    # connection are small and whole.
+    if (kind > 15 || size < 0 || kind > 7 && (!ends || size > 125)) wrong(1002);
+
+    if (size == 126) {
+        let more = take(socket, 2);
+        size = more[0] * 256 + more[1];
+    } else if (size == 127) {
+        let more = take(socket, 8);
+        for (i in range(0, 4)) if (more[i] != 0) wrong(1009);
+        if (more[4] > 127) wrong(1009);
+        size = ((more[4] * 256 + more[5]) * 256 + more[6]) * 256 + more[7];
+    }
+    if (kind < 8 && size > room) wrong(1009);
+
+    let key = take(socket, 4);
+
+    return Frame {
+        ends: ends,
+        kind: kind,
+        data: xor(take(socket, size), key)
+    };
+}
+
+# The next message, or `None` if the connection has ended.
+function next_message(socket: Socket) -> Option<Message> {
+    let mut code = 0;
+
+    try {
+        return read_message(socket);
+    } catch (error) {
+        code = code_in(error.message);
+    }
+
+    if (code == 0) {
+        give_up(socket);
+    } else {
+        end(socket, code);
+        # What comes after a wrong frame can't be read.
+        mark(socket, CLIENT_CLOSED, 1);
+    }
+
+    return None;
+}
+
+function code_in(message: string) -> i32 {
+    for (code in [1002, 1007, 1009]) if (message == "{WRONG}{code}") return code;
+
+    return 0;
+}
+
+function read_message(socket: Socket) -> Option<Message> {
+    let mut kind = 0;
+    let mut parts: list<bytes> = [];
+    let mut length = 0;
+
+    while (true) {
+        let frame = read_frame(socket, socket.message_limit - length);
+
+        if (frame.kind == PING) {
+            send_frame(socket, PONG, frame.data);
+            skip;
+        }
+        if (frame.kind == PONG) skip;
+        if (frame.kind == CLOSE) {
+            let answer = close_answer(frame.data);
+            if (answer != 1000) wrong(answer);
+
+            end(socket, 1000);
+            mark(socket, CLIENT_CLOSED, 1);
+            return None;
+        }
+
+        # A message may come in several frames, of which only the first has its kind.
+        if (frame.kind > BINARY || (frame.kind == 0) != (kind != 0)) wrong(1002);
+        if (kind == 0) kind = frame.kind;
+
+        parts = append(parts, frame.data);
+        length += len(frame.data);
+        if (!frame.ends) skip;
+
+        let data = len(parts) == 1 ? parts[0] : join_bytes(parts);
+        if (kind == BINARY) return Some(Message::Binary(data));
+
+        return match from_bytes(data) {
+            Pass(text) => text_message(text)
+            Fail(error) => not_utf8()
+        };
+    }
+
+    return None;
+}
+
+function text_message(text: string) -> Option<Message> {
+    return Some(Message::Text(text));
+}
+
+function not_utf8() -> Option<Message> {
+    wrong(1007);
+
+    return None;
+}
+
+# 1000 if a goodbye is written correctly, and otherwise what is wrong with it.
+function close_answer(data: bytes) -> i32 {
+    if (len(data) == 0) return 1000;
+    if (len(data) == 1) return 1002;
+
+    let code = data[0] * 256 + data[1];
+    let known = code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code <= 4999;
+    if (!known) return 1002;
+
+    return match from_bytes(cut(data, 2, len(data))) {
+        Pass(text) => 1000
+        Fail(error) => 1007
+    };
+}
