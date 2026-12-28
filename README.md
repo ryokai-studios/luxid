@@ -184,17 +184,17 @@ struct NewAccount {
 
 function register(request: Request) -> Response {
     let data: NewAccount = request.read_json();
-    data.validate({
+    let validated = data.validate({
         "name": [Required, Max(100)],
         "email": [Email, Max(200)],
         "password": [Min(10), Max(200)]
     });
 
-    return json("welcome").with_status(201);
+    return json("Welcome, " + validated.name).with_status(201);
 }
 ```
 
-If a field breaks a rule, the handler ends there and the client gets a 422 with the first
+`validate` gives the same data back, now checked. If a field breaks a rule, the handler ends there and the client gets a 422 with the first
 problem of each field:
 
 ```json
