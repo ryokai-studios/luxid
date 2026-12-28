@@ -1,13 +1,12 @@
 grab { split, trim, lower, slice, starts_with, from_bytes } from "std::text";
 grab { slice as cut, index_of_from, join as join_bytes } from "std::bytes";
 grab { read, write } from "std::net";
-grab { monotonic_millis, unix_seconds } from "std::time";
+grab { monotonic_millis } from "std::time";
 grab { Request } from "request";
 grab { Response, fail } from "response";
 grab { position_in, parse_url_query, hex_digit } from "url";
 grab { is_token, token_end, is_number, number_of } from "words";
-grab { http_date } from "date";
-grab { Line, begin } from "work";
+grab { Line, begin, date_now } from "work";
 grab { new_stream, write_bytes } from "stream";
 grab { write_stderr_line } from "std::io";
 
@@ -400,12 +399,12 @@ export function reason_of(status: i32) -> string {
 }
 
 # The start of an answer, up to `Connection`.
-function head_of(response: Response) -> string {
-    let mut head = "HTTP/1.1 {response.status} {reason_of(response.status)}\r\n";
+function head_of(line: Line, response: Response) -> string {
+    let mut head = "HTTP/1.1 {response.status} {reason_of(response.status)}\r\nDate: {date_now(line.work)}\r\n";
 
-    for (header in response.headers) head += header[0] + ": " + header[1] + "\r\n";
+    for (header in response.headers) head += "{header[0]}: {header[1]}\r\n";
 
-    return head + "Date: " + http_date(unix_seconds()) + "\r\n";
+    return head;
 }
 
 # Sends an answer, and tells whether the connection can be used again. `modern` is whether the
@@ -415,16 +414,11 @@ export function write_response(line: Line, response: Response, without_body: boo
 
     let connection = line.connection;
     let bodiless = response.status == 204 || response.status == 304;
-    let mut head = head_of(response);
+    let length = bodiless ? "" : "Content-Length: {len(response.body)}\r\n";
+    let state = keep ? "keep-alive" : "close";
+    let head = bytes("{head_of(line, response)}{length}Connection: {state}\r\n\r\n");
 
-    if (!bodiless) head += "Content-Length: {len(response.body)}\r\n";
-    head += keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-
-    if (bodiless || without_body) {
-        write(connection, bytes(head));
-    } else {
-        write(connection, bytes(head) + response.body);
-    }
+    write(connection, bodiless || without_body ? head : head + response.body);
 
     return keep;
 }
@@ -436,7 +430,7 @@ function write_stream(line: Line, response: Response, without_body: bool, modern
     let sized = response.stream_length >= 0;
     let chunked = !sized && modern;
     let stays = keep && (sized || chunked);
-    let mut head = head_of(response);
+    let mut head = head_of(line, response);
 
     if (sized) head += "Content-Length: {response.stream_length}\r\n";
     if (chunked) head += "Transfer-Encoding: chunked\r\n";
@@ -465,6 +459,6 @@ function write_stream(line: Line, response: Response, without_body: bool, modern
 }
 
 # Sends the start of an answer after which the connection belongs to another protocol.
-export function write_upgrade(connection: i64, response: Response) -> null {
-    write(connection, bytes(head_of(response) + "Connection: Upgrade\r\n\r\n"));
+export function write_upgrade(line: Line, response: Response) -> null {
+    write(line.connection, bytes(head_of(line, response) + "Connection: Upgrade\r\n\r\n"));
 }

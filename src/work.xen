@@ -1,5 +1,7 @@
 grab { spawn } from "std::task";
+grab { unix_seconds } from "std::time";
 grab { write_stderr_line } from "std::io";
+grab { http_date } from "date";
 
 # So many bytes of log are written at once, and not kept until the others had their turn.
 const MOST_LOG: i32 = 8192;
@@ -12,7 +14,10 @@ export struct Work {
     # How to end each open WebSocket, by its connection.
     closers: map<string, fn() -> null>,
     # The lines of the log that aren't written yet.
-    log: list<string>
+    log: list<string>,
+    # The last date that an answer had, and its second.
+    date: list<string>,
+    second: list<i64>
 }
 
 export function new_work() -> Work {
@@ -20,7 +25,9 @@ export function new_work() -> Work {
         busy: [0],
         stopping: [false],
         closers: {},
-        log: [""]
+        log: [""],
+        date: [""],
+        second: [0i64]
     };
 }
 
@@ -50,6 +57,20 @@ export function flush_log(log: list<string>) -> null {
     let lines = kept[0];
     kept[0] = "";
     write_stderr_line(lines);
+}
+
+# The date for an answer, which only changes once a second.
+export function date_now(work: Work) -> string {
+    let now = unix_seconds();
+
+    if (work.second[0] != now) {
+        let mut date = work.date;
+        let mut second = work.second;
+        date[0] = http_date(now);
+        second[0] = now;
+    }
+
+    return work.date[0];
 }
 
 # One connection of a server.

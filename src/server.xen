@@ -159,7 +159,7 @@ function answer_all(server: Server, site: Site, line: Line) -> null {
         let response = answer_with(site, request);
 
         if (len(response.upgrades) > 0) {
-            write_upgrade(connection, response);
+            write_upgrade(line, response);
             let work = response.upgrades[0];
             work(line, arrival.left);
             return;
