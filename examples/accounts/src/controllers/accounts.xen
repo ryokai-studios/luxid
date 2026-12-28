@@ -43,7 +43,7 @@ function sign_up_page(problem: string) -> Response {
 }
 
 function sign_in(database: i64, request: Request) -> Response {
-    let form = request.read_form<SignIn>();
+    let form: SignIn = request.read_form();
     let account = find_account(database, form.email);
 
     # Without an account this takes as long, and nothing fits.
@@ -55,7 +55,7 @@ function sign_in(database: i64, request: Request) -> Response {
 }
 
 function sign_up(database: i64, request: Request) -> Response {
-    let form = request.read_form<SignUp>();
+    let form: SignUp = request.read_form();
     if (len(form.password) < 12) return sign_up_page("The password needs 12 characters").with_status(422);
 
     let hash = hash_password(form.password);

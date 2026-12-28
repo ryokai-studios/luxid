@@ -38,7 +38,7 @@ function index(database: i64) -> Response {
 }
 
 function create(database: i64, request: Request) -> Response {
-    let note = request.read_json<NewNote>();
+    let note: NewNote = request.read_json();
     if (note.title == "") return fail(422, "a note needs a title");
 
     let query = prepare(database, "insert into notes (title) values (?) returning id");
