@@ -1,28 +1,114 @@
-grab { fields_of, name_of, FieldInfo } from "std::types";
+grab { fields_of, name_of, FieldInfo, Fields } from "std::types";
 grab { parse_or_panic, get, length_or_panic, as_string_or_panic, Value } from "std::json";
 grab { join, parse_float, slice, split, starts_with, trim } from "std::text";
 
 # How an error starts that `validate` gives. The problems follow as JSON.
 export const INVALID: string = "invalid: ";
 
-# What a field has to be. An `Option` that is `None` only fails `Required`.
-export enum Rule {
-    # Not `None`, not an empty list, and not a text of only spaces.
+enum Rule {
     Required,
-    # At least so many characters in a text or items in a list, or at least this number.
     Min(i64),
-    # The same for at most.
     Max(i64),
     Email,
-    # An address that starts with `http://` or `https://`.
     Url,
     OneOf(list<string>),
-    # The same value as another field, as for a password that is typed twice.
     Same(string),
-    # A rule of your own. It gets the text, and gives what is wrong, such as `has to be a
-    # color`, or an empty text.
     Check(fn(string) -> string)
 }
+
+# What one field has to be: `required().max(100)`. An `Option` that is `None` only fails
+# `required`.
+export struct FieldRules {
+    all: list<Rule>
+}
+
+# The rules for the fields of a struct: `{ name: required().max(100), email: email() }`.
+export type Rules<T> = Fields<T, FieldRules>;
+
+# --- Making rules ---
+
+# Not `None`, not an empty list, and not a text of only spaces.
+export function required() -> FieldRules {
+    return only(Required);
+}
+
+# At least so many characters in a text or items in a list, or at least this number.
+export function min(least: i64) -> FieldRules {
+    return only(Min(least));
+}
+
+# The same for at most.
+export function max(most: i64) -> FieldRules {
+    return only(Max(most));
+}
+
+export function email() -> FieldRules {
+    return only(Email);
+}
+
+# An address that starts with `http://` or `https://`.
+export function url() -> FieldRules {
+    return only(Url);
+}
+
+export function one_of(choices: list<string>) -> FieldRules {
+    return only(OneOf(choices));
+}
+
+# The same value as another field, as for a password that is typed twice.
+export function same(field: string) -> FieldRules {
+    return only(Same(field));
+}
+
+# A rule of your own. It gets the text, and gives what is wrong, such as `has to be a color`,
+# or an empty text.
+export function check(problem: fn(string) -> string) -> FieldRules {
+    return only(Check(problem));
+}
+
+function only(rule: Rule) -> FieldRules {
+    return FieldRules { all: [rule] };
+}
+
+function and(rules: FieldRules, rule: Rule) -> FieldRules {
+    return FieldRules { all: rules.all.append(rule) };
+}
+
+# The same ones again, for the end of others.
+
+export function FieldRules::required(rules: FieldRules) -> FieldRules {
+    return rules.and(Required);
+}
+
+export function FieldRules::min(rules: FieldRules, least: i64) -> FieldRules {
+    return rules.and(Min(least));
+}
+
+export function FieldRules::max(rules: FieldRules, most: i64) -> FieldRules {
+    return rules.and(Max(most));
+}
+
+export function FieldRules::email(rules: FieldRules) -> FieldRules {
+    return rules.and(Email);
+}
+
+export function FieldRules::url(rules: FieldRules) -> FieldRules {
+    return rules.and(Url);
+}
+
+export function FieldRules::one_of(rules: FieldRules, choices: list<string>) -> FieldRules {
+    return rules.and(OneOf(choices));
+}
+
+export function FieldRules::same(rules: FieldRules, field: string) -> FieldRules {
+    return rules.and(Same(field));
+}
+
+export function FieldRules::check(rules: FieldRules, problem: fn(string) -> string) -> FieldRules {
+    return rules.and(Check(problem));
+}
+
+# --- Checking ---
 
 # What is wrong with a field, as a sentence that starts with its name.
 export struct Problem {
@@ -31,9 +117,9 @@ export struct Problem {
 }
 
 # Checks the fields of a struct, and gives it back if all are right:
-# `let validated = data.validate({ "name": [Required, Max(100)] });`. If one breaks a rule, the
+# `let validated = data.validate({ name: required().max(100) });`. If one breaks a rule, the
 # client gets a 422 that says which, and the handler ends.
-export function validate<T>(data: T, rules: map<string, list<Rule>>) -> T {
+export function validate<T>(data: T, rules: Rules<T>) -> T {
     let found = data.problems(rules);
     if (len(found) > 0) panic(INVALID + serialize(found));
 
@@ -42,16 +128,16 @@ export function validate<T>(data: T, rules: map<string, list<Rule>>) -> T {
 
 # The same for handlers that answer themselves, as with a page: the first problem of each field,
 # in the order of the struct, or an empty list.
-export function problems<T>(data: T, rules: map<string, list<Rule>>) -> list<Problem> {
+export function problems<T>(data: T, rules: Rules<T>) -> list<Problem> {
     let fields = fields_of<T>();
-    for (name, wanted in rules) for (rule in wanted) check_rule(name_of<T>(), fields, name, rule);
+    for (name, wanted in rules.values) for (rule in wanted.all) check_rule(name_of<T>(), fields, name, rule);
 
     let values = parse_or_panic(serialize(data));
     let mut found: list<Problem> = [];
     for (field in fields) {
-        if (!contains(rules, field.name)) skip;
+        if (!contains(rules.values, field.name)) skip;
 
-        let problem = first_problem(values, field, rules[field.name]);
+        let problem = first_problem(values, field, rules.values[field.name].all);
         if (problem != "") found = found.append(Problem {
             field: field.name,
             message: "{field.name} {problem}"
