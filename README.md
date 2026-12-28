@@ -26,7 +26,7 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.7 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs Xenith 0.8.8 or newer. Declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
@@ -134,7 +134,30 @@ function sign_up(request: Request) -> Response {
 - Browsers leave out a box that isn't ticked, so give a `bool` the default `false`.
 - A `list` gets every value with its name, as from several boxes. An empty field is `None` for
   an `Option`.
-- A body of another kind is a 415. Forms with files don't work yet.
+- A body of another kind is a 415.
+
+### Files in forms
+
+With `<form method="post" enctype="multipart/form-data">`, a form can bring files:
+
+```xenith
+function add_photo(request: Request) -> Response {
+    let form = request.read_form<NewPhoto>();
+    let photo = request.upload("photo");
+    let name = photo.save_in("photos");
+
+    return redirect("/photos/" + name);
+}
+```
+
+- An `Upload` has a `name`, a `kind` such as `image/png`, and `data`. The name and the kind are
+  what the client says, so don't trust them.
+- `save_in` writes the file under a new name that nobody can guess, and gives you that name. It
+  keeps an ending such as `.png`, but not one that browsers would run, such as `.html` or `.svg`.
+- Without a file, `upload` answers 422. `uploads("photos")` gives all of them as a list, which
+  may be empty.
+- A request may have 1 MB. For more, raise `body_limit` in the [options](#options). The whole
+  request is in memory while you handle it.
 
 ## Responses
 
@@ -144,6 +167,59 @@ function sign_up(request: Request) -> Response {
 
 `html` takes the text as it is. Put `escape_html(name)` around every value that a visitor could
 have written, or they can add scripts to your page.
+
+## Answers in pieces
+
+`stream` sends each piece when it is written, so the client doesn't wait for all of it:
+
+```xenith
+function clock(request: Request) -> Response {
+    return stream("text/event-stream", fn(out: Stream) -> null {
+        while (out.is_open()) {
+            out.write("data: {unix_seconds()}\n\n");
+            sleep_millis(1000i64);
+        }
+    });
+}
+```
+
+This one is for `new EventSource("/clock")` in a page.
+
+- `is_open()` is false when the client has left or the server is stopping. Work without an end
+  should ask it each time.
+- `write_bytes` sends `bytes`. If you know the size, `sized_stream(kind, length, work)` lets
+  browsers show progress.
+- An error in the work cuts the answer off, so the client can tell that it isn't whole.
+
+## WebSockets
+
+```xenith
+function echo_back(request: Request) -> Response {
+    return websocket(request, {}, fn(socket: Socket) -> null {
+        while (socket.is_open()) {
+            let answer = match socket.receive_text() {
+                Some(text) => "you said " + text
+                None => ""
+            };
+
+            # After the end, this does nothing.
+            socket.send(answer);
+        }
+    });
+}
+```
+
+- `receive_text()` waits for the next text, and gives `None` when the client is gone.
+  `receive()` also takes bytes: it gives a `Message`, which is `Text` or `Binary`.
+- `send` and `send_bytes` don't wait for the client, and any task can use them. That makes a
+  chat: keep the sockets in a map and send to each, as in [`examples/live`](examples/live). A
+  client that leaves more than 8 MB waiting is given up.
+- The connection ends when the function returns, or with `close()`.
+- Pages of other sites can't connect, unless you name them: `{ origins:
+  ["https://app.example.com"] }`. A message may have 1 MB, or `message_limit`.
+- Clients that are silent for `idle_ms` are asked whether they are still there.
+- With several `workers`, people in different processes don't see each other. Use one worker
+  for a chat.
 
 ## Cookies
 
@@ -239,7 +315,8 @@ whether they changed. With `{ max_age: 3600 }` they don't ask for an hour. `file
 - Nothing outside the folder can be asked for, and neither can names that start with a dot.
   Links in the folder are followed.
 - A folder isn't listed, and has no `index.html` by itself.
-- Files are read whole, so this isn't for large videos.
+- Large files are read and sent in pieces. Browsers can ask for a part of a file, as when
+  someone jumps in a video.
 
 ## Async handlers
 
@@ -289,6 +366,37 @@ Those around the whole site also see requests that no route matches.
 An error in a handler becomes a 500, which middleware sees like any other response. Its
 message goes to the log, not to the client.
 
+### Limits on requests
+
+```xenith
+post("/sign-in", sign_in).with(limit({ requests: 5, seconds: 60 }))
+```
+
+Each address can ask five times at once, and after that once every 12 seconds. More get a 429
+with `Retry-After`.
+
+- Behind a proxy such as nginx, every request comes from the proxy. Say how many you have with
+  `proxies: 1`, and the address comes from `X-Forwarded-For`. Without a proxy leave it out,
+  because anyone can send that header.
+- `limit_by(options, fn(request: Request) -> string => ...)` counts by something else, such as
+  the user. An empty text has no limit.
+- Each worker counts by itself, and starts again when the program does.
+
+### Compression
+
+`.layer(compress)` sends text, such as pages, styles and JSON, as gzip to clients that can read
+it. Pictures, small answers and answers in pieces stay as they are, and so do large files.
+
+Don't use it for pages that have both a secret and something that the visitor of another site
+could choose: the size can give the secret away.
+
+## Stopping
+
+When someone presses Ctrl-C, or the system asks the program to stop (`SIGTERM`), the server
+takes no new requests, finishes those that it has, says goodbye to WebSockets, and `serve`
+returns. What comes after it in `main` can then clean up. Requests have `stop_ms` for this, and
+asking a second time ends the program at once.
+
 ## Options
 
 `listen(address, { ... })` takes:
@@ -300,6 +408,7 @@ message goes to the log, not to the client.
 | `body_limit` | 1048576 | the largest body, in bytes |
 | `idle_ms` | 30000 | how long a client may be silent |
 | `request_ms` | 60000 | how long a request may take to arrive |
+| `stop_ms` | 10000 | how long requests may take when the server stops |
 
 Open databases after `listen`, so that each worker has its own connection.
 
@@ -310,6 +419,6 @@ tests run with `xenith run` in [`tests`](tests).
 
 ## Limits
 
-- There are no uploads, templates or WebSockets yet.
-- Nothing limits how often someone can try to sign in. Leave that to a proxy, or count it
-  yourself. Each try takes 32 MB for a moment.
+- Requests are in memory as a whole, also uploads.
+- There is no HTTP/2. Put a proxy in front if you need it.
+- Each try to sign in takes 32 MB for a moment, so put a `limit` on it.
