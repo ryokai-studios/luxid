@@ -1,4 +1,4 @@
-grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, same, check as passes } from "luxid";
+grab { router, get, post, delete, under, Route, text, json, html, escape_html, empty, redirect, listen, test_request, Router, Request, Response, sessions, cors, CorsOptions, files, file, SameSite, Cookie, validate, problems, Rules, FieldRules, required, min, max, email, url, one_of, matches, same, check as passes } from "luxid";
 grab { check, check_true, show, header_of, talk, without_date, status_of } from "checks";
 grab { too_many_requests_are_refused, files_come_with_forms, files_are_saved_under_new_names, text_is_compressed, live_site, answers_come_in_pieces, parts_of_files_are_served, sockets_carry_messages, sockets_are_checked, silent_sockets_are_asked, a_server_finishes, serve_with_workers, workers_share_limits_and_rooms } from "live";
 grab { http_date } from "luxid/date";
@@ -102,7 +102,8 @@ struct Order {
     price: Option<Decimal> = None,
     tags: list<string> = ["a"],
     size: string = "S",
-    site: string = "https://a.b/c?d"
+    site: string = "https://a.b/c?d",
+    number: Option<string> = None
 }
 
 function code() -> FieldRules {
@@ -118,7 +119,8 @@ function Order::rules() -> Rules<Order> {
         price: min(0),
         tags: required().max(2),
         size: one_of(["S", "M"]).check(fn(size: string) -> string => size == "M" ? "is sold out" : ""),
-        site: url()
+        site: url(),
+        number: matches(raw("^[A-Z]{3}-\d+$")).max(8)
     };
 }
 
@@ -165,9 +167,13 @@ function fields_are_validated() -> null {
     refused("a rule of the site", "size", "\"M\"", "is sold out");
     for (wrong in ["a.b", "ftp://a.b", "https://", "https:///a", "http://a b"]) refused(wrong, "site", serialize(wrong), "has to be a web address");
 
+    refused("another format", "number", "\"ABCD-42\"", "has the wrong format");
+    refused("a rule after a pattern", "number", "\"ABC-42424\"", "can have at most 8 characters");
+    accepted("the right format", "number", "\"ABC-42\"");
+
     check("many at once", ordered("{{\"count\":0,\"code\":\"\"}}"), "422 {{\"error\":\"code is required\",\"errors\":{{\"code\":\"code is required\",\"count\":\"count has to be at least 1\"}}}}");
 
-    let chain = Order { code: "abc" }.problems({ code: max(9).required().email().url().one_of(["a"]).same("size").check(fn(code: string) -> string => "is wrong") });
+    let chain = Order { code: "abc" }.problems({ code: max(9).required().email().url().one_of(["a"]).matches("^b").same("size").check(fn(code: string) -> string => "is wrong") });
     check("every rule can follow others", chain[0].message, "code has to be an email address");
 
     let found = Order { code: "", count: 0 }.problems(Order::rules());
