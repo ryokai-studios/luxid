@@ -487,6 +487,43 @@ let tokens = jwt(variable("TOKEN_SECRET")[0], { max_age: 900 });    # `get` of `
   read.
 - For links that do something else, such as a new password, take another secret.
 
+## Mail
+
+`mailer` takes the address of your mail server and who the mails are from. Make it once, and give
+it to your controllers:
+
+```xenith
+let post = mailer("smtp://user:password@smtp.example.com", "Kente Shop <hello@shop.com>");
+```
+
+```xenith
+async function welcome(post: Mailer, request: Request) -> Response {
+    let data: NewAccount = request.read_json();
+
+    await post.send(Mail {
+        to: data.email,
+        subject: "Welcome",
+        text: "Hello {data.name}, your account is ready."
+    });
+
+    return empty(204);
+}
+```
+
+- A `Mail` can also have an `html`, next to the `text` or instead of it, and a `reply_to`. Use
+  `escape_html` for what others wrote. It goes to one person: `ama@shop.com` or
+  `Ama Mensah <ama@shop.com>`. There are no attachments yet.
+- With `await`, an error in sending is an error in the handler. Without it, the client doesn't
+  wait, and an error only goes to the log. Nothing sends the mail again. Then call `wait_all()` of
+  `std::task` after `serve`, so that mails on their way still leave when the server stops.
+- `log:` as the address prints mails in the terminal instead, while you develop. `memory:` keeps
+  them, and `post.sent()` lists them in your tests.
+- The address has a password in it, so read it from the environment. Write `%40` for an `@` in the
+  user, and `%2F` for a `/`.
+- Mails and passwords only travel with TLS: after `STARTTLS` for `smtp://`, on port 587, and from
+  the start for `smtps://`, on port 465. Only a server on `localhost` may do without. `?tls=off`
+  allows that for others, and `?ca=file.pem` trusts a certificate of your own.
+
 ## Calls from other sites
 
 A page on `https://app.example.com` can only use an API on another address if that allows it.
