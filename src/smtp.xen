@@ -1,0 +1,87 @@
+grab { read, write } from "std::net";
+grab { join, slice, index_of } from "std::bytes";
+grab { from_bytes, slice as slice_text, starts_with } from "std::text";
+
+# What is said on a connection to a mail server, line by line.
+export struct Talk {
+    connection: i64,
+    # What came and wasn't read yet, as one item, so that all copies see it change.
+    held: list<bytes>
+}
+
+# More than any answer has.
+const ANSWER_LIMIT: i32 = 65536;
+
+export function new_talk(connection: i64) -> Talk {
+    return Talk {
+        connection: connection,
+        held: [bytes("")]
+    };
+}
+
+# Says one line, and gives the lines of the answer without their codes. Another code than
+# `code`, or than one that starts with it, is an error about `what`.
+export function Talk::ask(talk: Talk, line: string, code: string, what: string) -> list<string> {
+    write(talk.connection, bytes(line + "\r\n"));
+
+    return talk.expect(code, what);
+}
+
+export function Talk::expect(talk: Talk, code: string, what: string) -> list<string> {
+    let mut lines: list<string> = [];
+    let mut size = 0;
+
+    # `250-` goes on, and `250 ` is the last line.
+    while (true) {
+        let line = next_line(talk);
+        size += len(line);
+        if (len(lines) > 100 || size > ANSWER_LIMIT) panic("the mail server says too much");
+        if (!starts_with(line, code)) panic("the mail server refused {what}: {line}");
+
+        lines = lines.append(len(line) > 4 ? slice_text(line, 4, len(line)) : "");
+        if (len(line) < 4 || !starts_with(slice_text(line, 3, len(line)), "-")) return lines;
+    }
+
+    return lines;
+}
+
+# Before TLS begins, the server has nothing more to say. If there is something, someone on the
+# way added it, for it to be taken as said in secret.
+export function Talk::nothing_left(talk: Talk) -> null {
+    if (len(talk.held[0]) > 0) panic("the mail server said more before TLS than it should");
+}
+
+function next_line(talk: Talk) -> string {
+    let mut held = talk.held;
+
+    while (true) {
+        let end = match index_of(held[0], bytes("\n")) {
+            Some(place) => place
+            None => -1
+        };
+        if (end >= 0) {
+            let line = slice(held[0], 0, end > 0 && held[0][end - 1] == 13 ? end - 1 : end);
+            held[0] = slice(held[0], end + 1, len(held[0]));
+
+            return readable(line);
+        }
+
+        if (len(held[0]) > ANSWER_LIMIT) panic("the mail server says too much");
+        let part = read(talk.connection, 4096);
+        if (len(part) == 0) panic("the mail server ended the connection");
+        held[0] = join([held[0], part]);
+    }
+
+    return "";
+}
+
+function readable(line: bytes) -> string {
+    return match from_bytes(line) {
+        Pass(text) => text
+        Fail(error) => panic_text("the mail server says something that isn't text")
+    };
+}
+
+function panic_text(message: string) -> string {
+    panic(message);
+}
