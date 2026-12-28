@@ -123,9 +123,9 @@ function order_rules() -> map<string, list<Rule>> {
 function ordered(body: string) -> string {
     let site = router().add(post("/", fn(request: Request) -> Response {
         let data: Order = request.read_json();
-        data.validate(order_rules());
+        let validated = data.validate(order_rules());
 
-        return text("fine");
+        return text("fine " + validated.size);
     }));
 
     return show(site.handle(test_request("POST", "/", body)));
@@ -138,11 +138,11 @@ function refused(name: string, field: string, value: string, problem: string) ->
 }
 
 function accepted(name: string, field: string, value: string) -> null {
-    check(name, ordered("{{\"{field}\":{value}}}"), "200 fine");
+    check(name, ordered("{{\"{field}\":{value}}}"), "200 fine S");
 }
 
 function fields_are_validated() -> null {
-    check("nothing is wrong", ordered("{{}}"), "200 fine");
+    check("nothing is wrong", ordered("{{}}"), "200 fine S");
     refused("only spaces", "code", "\"  \"", "is required");
     refused("too short", "code", "\"é\"", "needs at least 2 characters");
     refused("too long", "code", "\"abcde\"", "can have at most 4 characters");

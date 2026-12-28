@@ -30,11 +30,14 @@ export struct Problem {
     message: string
 }
 
-# Checks the fields of a struct: `data.validate({ "name": [Required, Max(100)] })`. If one
-# breaks a rule, the client gets a 422 that says which, and the handler ends.
-export function validate<T>(data: T, rules: map<string, list<Rule>>) -> null {
+# Checks the fields of a struct, and gives it back if all are right:
+# `let validated = data.validate({ "name": [Required, Max(100)] });`. If one breaks a rule, the
+# client gets a 422 that says which, and the handler ends.
+export function validate<T>(data: T, rules: map<string, list<Rule>>) -> T {
     let found = data.problems(rules);
     if (len(found) > 0) panic(INVALID + serialize(found));
+
+    return data;
 }
 
 # The same for handlers that answer themselves, as with a page: the first problem of each field,
