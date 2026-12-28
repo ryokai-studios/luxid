@@ -1,7 +1,0 @@
-{
-    "runtime.version": "LuaJIT",
-    "runtime.path": ["?.lua", "?/init.lua", ".luxid/current/src/?.lua", ".luxid/current/src/?/init.lua"],
-    "workspace.library": [".luxid/current/src"],
-    "workspace.checkThirdParty": false,
-    "diagnostics.globals": ["ngx"]
-}
