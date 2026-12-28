@@ -26,12 +26,21 @@ function main() -> i32 {
 
 ## Install
 
-Luxid needs Xenith 0.8.9 or newer. Declare it in your project's `xenith.toml`:
+Luxid needs [Xenith](https://github.com/jhayonline/xenith) 0.8.9 or newer. Get a copy of it:
+
+```sh
+git clone https://github.com/ryokai-studios/luxid.git ~/luxid
+```
+
+Then declare it in your project's `xenith.toml`:
 
 ```toml
 [dependencies]
-luxid = { path = "~/software/personal/xenith/luxid" }
+luxid = { path = "~/luxid" }
 ```
+
+Until December 2026, Luxid was a framework in Lua. Its last version is
+[0.1.0 Preview 2](https://github.com/ryokai-studios/luxid/releases/tag/v0.1.0-preview.2).
 
 ## Controllers
 
