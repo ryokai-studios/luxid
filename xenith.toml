@@ -2,3 +2,7 @@
 name = "luxid"
 version = "0.1.0"
 edition = "2028"
+
+[dependencies]
+# Only for `luxid/jobs`. Programs that don't use it don't need a database.
+xorm = "0.1"

@@ -1,0 +1,12 @@
+# Written by ace. Keep it in git, so that everyone gets the same packages.
+version = 1
+
+[[packages]]
+name = "xorm"
+version = "0.1.2"
+git = "https://github.com/jhayonline/xorm"
+listed = true
+commit = "ae07da8458f678be192d0ffacfde9a53e5ec832c"
+fingerprint = "ceae11244013cc846a12bf8d246f9ef4f31a89dc3184c1c66540c15d56e5bd36"
+
+[packages.needs]
