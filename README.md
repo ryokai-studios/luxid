@@ -44,8 +44,8 @@ Until December 2026, Luxid was a framework in Lua. Its last version is
 
 ## Controllers
 
-A controller is a file with a `routes` function, which returns a list of its routes. It doesn't know where it is used; `nest`
-decides that.
+A controller is a file that ends with a `routes` function, which returns a list of its routes.
+It doesn't know where it is used; `nest` decides that.
 
 ```xenith
 grab { get, json, fail, Route, Request, Response } from "luxid";
@@ -53,13 +53,6 @@ grab { get, json, fail, Route, Request, Response } from "luxid";
 struct User {
     id: string,
     name: string
-}
-
-export function routes() -> list<Route> {
-    return [
-        get("/", index),
-        get("/:id", show)
-    ];
 }
 
 function index(request: Request) -> Response {
@@ -71,6 +64,13 @@ function show(request: Request) -> Response {
     if (id != "1") return fail(404, "there is no such user");
 
     return json(User { id: id, name: "Ama" });
+}
+
+export function routes() -> list<Route> {
+    return [
+        get("/", index),
+        get("/:id", show)
+    ];
 }
 ```
 
@@ -167,6 +167,73 @@ function add_photo(request: Request) -> Response {
   may be empty.
 - A request may have 1 MB. For more, raise `body_limit` in the [options](#options). The whole
   request is in memory while you handle it.
+
+## Validation
+
+`validate` checks what a client sent, in JSON, a form or a query. It takes a list of rules for
+each field:
+
+```xenith
+grab { json, validate, Request, Response } from "luxid";
+
+struct NewAccount {
+    name: string,
+    email: string,
+    password: string
+}
+
+function register(request: Request) -> Response {
+    let form: NewAccount = request.read_json();
+    form.validate({
+        "name": [Required, Max(100)],
+        "email": [Email, Max(200)],
+        "password": [Min(10), Max(200)]
+    });
+
+    return json("welcome").with_status(201);
+}
+```
+
+If a field breaks a rule, the handler ends there and the client gets a 422 with the first
+problem of each field:
+
+```json
+{
+  "error": "email has to be an email address",
+  "errors": {
+    "email": "email has to be an email address",
+    "password": "password needs at least 10 characters"
+  }
+}
+```
+
+| Rule | The field |
+|---|---|
+| `Required` | isn't `None`, an empty list, or a text of only spaces |
+| `Min(10)`, `Max(100)` | has so many characters or items; for a number, the number itself |
+| `Email` | looks like an email address |
+| `Url` | starts with `http://` or `https://` |
+| `OneOf(["S", "M"])` | is one of these texts |
+| `Same("password")` | is the same as another field |
+| `Check(is_color)` | passes a function of yours |
+
+- The compiler finds a misspelled rule. A rule for a field that isn't there, or for the wrong
+  type, is an error on every request, so your first test finds it.
+- An `Option` that is `None` only fails `Required`. An empty text is still checked.
+- Your own rule takes the text, and gives what is wrong or an empty text:
+
+```xenith
+function is_color(text: string) -> string {
+    return starts_with(text, "#") ? "" : "has to start with #";
+}
+```
+
+- To use rules twice, keep them: `const PASSWORD: list<Rule> = [Min(10), Max(200)];`.
+- `form.problems({ ... })` gives the problems as a list instead, for a handler that answers with
+  a page. `fail_with(422, problems)` is the answer that `validate` gives.
+- A struct inside another has its own rules: `order.address.validate({ ... })`.
+- A field that is missing or has the wrong type is found before the rules, by `read_json`. That
+  answer has only the `error`.
 
 ## Responses
 
