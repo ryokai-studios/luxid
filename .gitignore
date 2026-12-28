@@ -3,3 +3,4 @@ target/
 *.pem
 tests/public/
 tests/secret.txt
+photos/

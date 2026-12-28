@@ -1,0 +1,74 @@
+grab { router, get, post, listen, files, file, compress, limit, text, redirect, stream, websocket, Request, Response, Stream, Socket } from "luxid";
+grab { create_dir, is_dir } from "std::fs";
+grab { sleep_millis, unix_seconds } from "std::time";
+
+# A chat, photos and a clock: open http://127.0.0.1:3000 in two windows.
+
+# Everyone in the chat, by a number.
+struct Room {
+    people: map<string, Socket>,
+    next: list<i32>
+}
+
+function say(room: Room, message: string) -> null {
+    for (name, person in room.people) person.send(message);
+}
+
+function chat(room: Room, socket: Socket) -> null {
+    let mut people = room.people;
+    let mut next = room.next;
+    next[0] += 1;
+    let name = "{next[0]}";
+    people[name] = socket;
+    say(room, "{name} came");
+
+    while (true) {
+        let message = match socket.receive_text() {
+            Some(text) => text
+            None => ""
+        };
+        if (!socket.is_open()) stop;
+
+        say(room, name + ": " + message);
+    }
+
+    remove(people, name);
+    say(room, "{name} left");
+}
+
+function clock(request: Request) -> Response {
+    return stream("text/event-stream", fn(out: Stream) -> null {
+        while (out.is_open()) {
+            out.write("data: {unix_seconds()}\n\n");
+            sleep_millis(1000i64);
+        }
+    });
+}
+
+function add_photo(request: Request) -> Response {
+    let photo = request.upload("photo");
+    let name = photo.save_in("photos");
+
+    return redirect("/photos/" + name);
+}
+
+function main() -> i32 {
+    let everyone: map<string, Socket> = {};
+    let room = Room {
+        people: everyone,
+        next: [0]
+    };
+    if (!is_dir("photos")) create_dir("photos");
+
+    let site = router()
+        .add(get("/", fn(request: Request) -> Response => file("public/index.html")))
+        .add(get("/clock", clock))
+        .add(get("/chat", fn(request: Request) -> Response => websocket(request, {}, fn(socket: Socket) -> null => chat(room, socket))))
+        .add(post("/photos", add_photo).with(limit({ requests: 10, seconds: 60 })))
+        .nest("/photos", files("photos", {}))
+        .layer(compress);
+
+    # Photos may have 10 MB.
+    listen("127.0.0.1:3000", { body_limit: 10485760 }).serve(site);
+    return 0;
+}
