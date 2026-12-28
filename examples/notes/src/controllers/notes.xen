@@ -1,4 +1,4 @@
-grab { get, post, delete, json, empty, fail, Route, Request, Response } from "luxid";
+grab { get, post, delete, json, empty, fail, validate, Route, Request, Response } from "luxid";
 grab { prepare, bind_i64, bind_string, step, column_i64, column_string, finalize } from "std::db";
 grab { parse_i64 } from "std::text";
 
@@ -10,16 +10,6 @@ struct Note {
 # What a client sends to make a note.
 struct NewNote {
     title: string
-}
-
-# Every route of this controller. `main` decides where they are.
-export function routes(database: i64) -> list<Route> {
-    return [
-        get("/", fn(request: Request) -> Response => index(database)),
-        post("/", fn(request: Request) -> Response => create(database, request)),
-        get("/:id", fn(request: Request) -> Response => show(database, request)),
-        delete("/:id", fn(request: Request) -> Response => remove(database, request))
-    ];
 }
 
 function index(database: i64) -> Response {
@@ -39,7 +29,7 @@ function index(database: i64) -> Response {
 
 function create(database: i64, request: Request) -> Response {
     let note: NewNote = request.read_json();
-    if (note.title == "") return fail(422, "a note needs a title");
+    note.validate({ "title": [Required, Max(200)] });
 
     let query = prepare(database, "insert into notes (title) values (?) returning id");
     bind_string(query, 1, note.title);
@@ -85,4 +75,14 @@ function remove(database: i64, request: Request) -> Response {
     finalize(query);
 
     return empty(204);
+}
+
+# Every route of this controller. `main` decides where they are.
+export function routes(database: i64) -> list<Route> {
+    return [
+        get("/", fn(request: Request) -> Response => index(database)),
+        post("/", fn(request: Request) -> Response => create(database, request)),
+        get("/:id", fn(request: Request) -> Response => show(database, request)),
+        delete("/:id", fn(request: Request) -> Response => remove(database, request))
+    ];
 }
