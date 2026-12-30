@@ -3,10 +3,10 @@ version = 1
 
 [[packages]]
 name = "xorm"
-version = "0.1.2"
+version = "0.1.6"
 git = "https://github.com/jhayonline/xorm"
 listed = true
-commit = "ae07da8458f678be192d0ffacfde9a53e5ec832c"
-fingerprint = "ceae11244013cc846a12bf8d246f9ef4f31a89dc3184c1c66540c15d56e5bd36"
+commit = "08896ba472633d145eb3a248a9110e01adf04597"
+fingerprint = "6e3789a7639b9a2a8a92a40926a711262ecb6a129e250eb24955390297cefdfc"
 
 [packages.needs]
