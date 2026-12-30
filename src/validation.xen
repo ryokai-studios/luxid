@@ -1,7 +1,7 @@
 grab { Regex } from "std::regex";
 grab { fields_of, name_of, FieldInfo, Fields } from "std::types";
-grab { parse_or_panic, get, length_or_panic, as_string_or_panic, Value } from "std::json";
-grab { join, parse_float, slice, split, starts_with, trim } from "std::text";
+grab { members, items } from "std::json";
+grab { join, parse_f64, slice, split, starts_with, trim } from "std::text";
 
 # How an error starts that `validate` gives. The problems follow as JSON.
 export const INVALID: string = "invalid: ";
@@ -144,7 +144,7 @@ export function problems<T>(data: T, rules: Rules<T>) -> list<Problem> {
     let fields = fields_of<T>();
     for (name, wanted in rules.values) for (rule in wanted.all) check_rule(name_of<T>(), fields, name, rule);
 
-    let values = parse_or_panic(serialize(data));
+    let values = members(serialize(data));
     let mut found: list<Problem> = [];
     for (field in fields) {
         if (!contains(rules.values, field.name)) skip;
@@ -191,20 +191,17 @@ function is_list(holds: string) -> bool {
 }
 
 function is_number(holds: string) -> bool {
-    return ["i32", "i64", "float", "Decimal"].contains(holds);
+    return ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64", "Decimal"].contains(holds);
 }
 
 # --- The rules ---
 
-function first_problem(values: Value, field: FieldInfo, rules: list<Rule>) -> string {
+function first_problem(values: map<string, string>, field: FieldInfo, rules: list<Rule>) -> string {
     # `serialize` leaves out a field that is `None`.
-    let value = match get(values, field.name) {
-        Pass(value) => value
-        Fail(error) => Value { raw: "null" }
-    };
+    let value = contains(values, field.name) ? values[field.name] : "null";
 
     for (rule in rules) {
-        let problem = value.raw == "null" ? problem_of_nothing(rule) : problem_of(values, field, value, rule);
+        let problem = value == "null" ? problem_of_nothing(rule) : problem_of(values, field, value, rule);
         if (problem != "") return problem;
     }
 
@@ -218,62 +215,62 @@ function problem_of_nothing(rule: Rule) -> string {
     };
 }
 
-function problem_of(values: Value, field: FieldInfo, value: Value, rule: Rule) -> string {
+function problem_of(values: map<string, string>, field: FieldInfo, value: string, rule: Rule) -> string {
     # A `Decimal` is a text in JSON, but has to be compared as a number.
-    let measured = contains(field.holds, "Decimal") ? Value { raw: as_string_or_panic(value) } : value;
+    let measured = contains(field.holds, "Decimal") ? deserialize<string>(value) : value;
 
     return match rule {
         Required => is_blank(value) ? "is required" : ""
-        Min(least) => size_of(measured) < float(least) ? too_small(measured, least) : ""
-        Max(most) => size_of(measured) > float(most) ? too_large(measured, most) : ""
-        Email => is_email(as_string_or_panic(value)) ? "" : "has to be an email address"
-        Url => is_url(as_string_or_panic(value)) ? "" : "has to be a web address"
-        OneOf(choices) => choices.contains(as_string_or_panic(value)) ? "" : "has to be one of: " + join(choices, ", ")
-        Matches(regex) => regex.matches(as_string_or_panic(value)) ? "" : "has the wrong format"
+        Min(least) => size_of(measured) < f64(least) ? too_small(measured, least) : ""
+        Max(most) => size_of(measured) > f64(most) ? too_large(measured, most) : ""
+        Email => is_email(deserialize<string>(value)) ? "" : "has to be an email address"
+        Url => is_url(deserialize<string>(value)) ? "" : "has to be a web address"
+        OneOf(choices) => choices.contains(deserialize<string>(value)) ? "" : "has to be one of: " + join(choices, ", ")
+        Matches(regex) => regex.matches(deserialize<string>(value)) ? "" : "has the wrong format"
         Same(other) => is_same(values, value, other) ? "" : "has to be the same as {other}"
-        Check(problem) => problem(as_string_or_panic(value))
+        Check(problem) => problem(deserialize<string>(value))
     };
 }
 
-function is_text(value: Value) -> bool {
-    return starts_with(value.raw, "\"");
+function is_text(value: string) -> bool {
+    return starts_with(value, "\"");
 }
 
-function is_blank(value: Value) -> bool {
-    return is_text(value) ? trim(as_string_or_panic(value)) == "" : value.raw == "[]";
+function is_blank(value: string) -> bool {
+    return is_text(value) ? trim(deserialize<string>(value)) == "" : value == "[]";
 }
 
 # The characters of a text, the items of a list, or the number itself.
-function size_of(value: Value) -> float {
-    if (is_text(value)) return float(characters_in(as_string_or_panic(value)));
-    if (starts_with(value.raw, "[")) return float(length_or_panic(value));
+function size_of(value: string) -> f64 {
+    if (is_text(value)) return f64(characters_in(deserialize<string>(value)));
+    if (starts_with(value, "[")) return f64(len(items(value)));
 
-    return match parse_float(value.raw) {
+    return match parse_f64(value) {
         Some(number) => number
         None => panic_about(value)
     };
 }
 
-function panic_about(value: Value) -> float {
-    panic("{value.raw} is not a number");
+function panic_about(value: string) -> f64 {
+    panic("{value} is not a number");
 }
 
-function too_small(value: Value, least: i64) -> string {
+function too_small(value: string, least: i64) -> string {
     let unit = unit_of(value, least);
 
     return unit == "" ? "has to be at least {least}" : "needs at least {least} {unit}";
 }
 
-function too_large(value: Value, most: i64) -> string {
+function too_large(value: string, most: i64) -> string {
     let unit = unit_of(value, most);
 
     return unit == "" ? "can be at most {most}" : "can have at most {most} {unit}";
 }
 
-function unit_of(value: Value, count: i64) -> string {
+function unit_of(value: string, count: i64) -> string {
     let one = count == 1i64;
     if (is_text(value)) return one ? "character" : "characters";
-    if (starts_with(value.raw, "[")) return one ? "item" : "items";
+    if (starts_with(value, "[")) return one ? "item" : "items";
 
     return "";
 }
@@ -314,9 +311,6 @@ function has_gaps(text: string) -> bool {
     return false;
 }
 
-function is_same(values: Value, value: Value, other: string) -> bool {
-    return match get(values, other) {
-        Pass(found) => found.raw == value.raw
-        Fail(error) => false
-    };
+function is_same(values: map<string, string>, value: string, other: string) -> bool {
+    return contains(values, other) && values[other] == value;
 }
